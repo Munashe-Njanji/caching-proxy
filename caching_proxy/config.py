@@ -1,0 +1,90 @@
+"""Validated runtime configuration for the proxy."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_TTL_SECONDS = 300.0
+DEFAULT_MAX_ENTRIES = 1024
+DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
+DEFAULT_CACHE_FILE = "cache_data.json"
+DEFAULT_UPSTREAM_TIMEOUT = 30.0
+DEFAULT_FLUSH_INTERVAL = 30.0
+DEFAULT_ADMIN_PREFIX = "/__proxy"
+
+
+class ConfigError(ValueError):
+    """Raised when the proxy is given an invalid setting."""
+
+
+def normalise_origin(origin: str) -> str:
+    """Return ``origin`` without a trailing slash, or raise :class:`ConfigError`.
+
+    The origin must be an absolute ``http`` or ``https`` URL. It may carry a
+    base path (``https://api.example.com/v1``) but not a query or fragment,
+    because the client's own path and query are appended to it.
+    """
+    value = origin.strip()
+    parts = urlsplit(value)
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        raise ConfigError(f"origin must be an absolute http(s) URL, got {origin!r}")
+    if parts.query or parts.fragment:
+        raise ConfigError("origin must not contain a query string or fragment")
+    return value.rstrip("/")
+
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    """Everything the proxy needs to run.
+
+    Attributes:
+        origin: Base URL that requests are forwarded to.
+        port: TCP port to listen on.
+        host: Interface to bind. Defaults to loopback so the proxy is not
+            exposed to the network by accident.
+        ttl: Seconds a response stays fresh when the origin does not say.
+        max_entries: Most responses kept before the least recently used is
+            evicted.
+        max_body_bytes: Responses larger than this are served but not cached.
+        cache_file: JSON file the cache is persisted to, or ``None`` to keep
+            the cache in memory only.
+        upstream_timeout: Total seconds allowed for one origin request.
+        respect_cache_control: Honour the origin's ``Cache-Control``,
+            ``Vary`` and ``Set-Cookie`` headers when deciding what to cache.
+        flush_interval: Seconds between background saves of the cache file.
+        admin_prefix: Path prefix of the built-in health, stats and purge
+            endpoints.
+    """
+
+    origin: str
+    port: int = 3000
+    host: str = DEFAULT_HOST
+    ttl: float = DEFAULT_TTL_SECONDS
+    max_entries: int = DEFAULT_MAX_ENTRIES
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
+    cache_file: str | None = DEFAULT_CACHE_FILE
+    upstream_timeout: float = DEFAULT_UPSTREAM_TIMEOUT
+    respect_cache_control: bool = True
+    flush_interval: float = DEFAULT_FLUSH_INTERVAL
+    admin_prefix: str = DEFAULT_ADMIN_PREFIX
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "origin", normalise_origin(self.origin))
+        if not 1 <= self.port <= 65535:
+            raise ConfigError(f"port must be between 1 and 65535, got {self.port}")
+        if self.ttl <= 0:
+            raise ConfigError(f"ttl must be positive, got {self.ttl}")
+        if self.max_entries < 1:
+            raise ConfigError(f"max_entries must be at least 1, got {self.max_entries}")
+        if self.max_body_bytes < 0:
+            raise ConfigError(f"max_body_bytes must not be negative, got {self.max_body_bytes}")
+        if self.upstream_timeout <= 0:
+            raise ConfigError(f"upstream_timeout must be positive, got {self.upstream_timeout}")
+        if self.flush_interval <= 0:
+            raise ConfigError(f"flush_interval must be positive, got {self.flush_interval}")
+        prefix = "/" + self.admin_prefix.strip("/")
+        if prefix == "/":
+            raise ConfigError("admin_prefix must not be the root path")
+        object.__setattr__(self, "admin_prefix", prefix)
