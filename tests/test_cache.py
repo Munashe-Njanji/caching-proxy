@@ -1,0 +1,175 @@
+import pytest
+
+from caching_proxy.cache import CachedResponse, CacheStats, ResponseCache
+
+
+class FakeClock:
+    def __init__(self, now: float = 1_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+HEADERS = (("Content-Type", "application/json"),)
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture
+def cache(clock: FakeClock) -> ResponseCache:
+    return ResponseCache(max_entries=3, default_ttl=60, clock=clock)
+
+
+def put(cache: ResponseCache, key: str, body: bytes = b"{}", ttl: float | None = None) -> None:
+    cache.store(key, status=200, headers=HEADERS, body=body, ttl=ttl)
+
+
+def test_miss_then_hit(cache: ResponseCache) -> None:
+    assert cache.get("/products") is None
+    put(cache, "/products", b"[1, 2]")
+
+    entry = cache.get("/products")
+
+    assert entry is not None
+    assert entry.body == b"[1, 2]"
+    assert entry.headers == HEADERS
+    assert cache.stats.as_dict() == {
+        "hits": 1,
+        "misses": 1,
+        "stores": 1,
+        "evictions": 0,
+        "expirations": 0,
+        "hit_ratio": 0.5,
+    }
+
+
+def test_entries_expire_after_their_ttl(cache: ResponseCache, clock: FakeClock) -> None:
+    put(cache, "/short", ttl=5)
+    put(cache, "/default")
+
+    clock.advance(10)
+
+    assert cache.get("/short") is None
+    assert cache.get("/default") is not None
+    assert cache.stats.expirations == 1
+    assert "/short" not in cache
+
+
+def test_least_recently_used_entry_is_evicted(cache: ResponseCache) -> None:
+    for key in ("/a", "/b", "/c"):
+        put(cache, key)
+    cache.get("/a")  # /a is now the most recently used
+
+    put(cache, "/d")
+
+    assert "/b" not in cache
+    assert set(cache.keys()) == {"/a", "/c", "/d"}
+    assert cache.stats.evictions == 1
+
+
+def test_lru_order_is_exact(cache: ResponseCache) -> None:
+    for key in ("/a", "/b", "/c"):
+        put(cache, key)
+    cache.get("/a")
+    put(cache, "/d")
+    assert list(cache.keys()) == ["/c", "/a", "/d"]
+
+
+def test_storing_an_existing_key_replaces_it(cache: ResponseCache, clock: FakeClock) -> None:
+    put(cache, "/a", b"old", ttl=5)
+    clock.advance(4)
+    put(cache, "/a", b"new", ttl=5)
+    clock.advance(4)
+
+    entry = cache.get("/a")
+    assert entry is not None
+    assert entry.body == b"new"
+    assert len(cache) == 1
+
+
+def test_delete_and_clear(cache: ResponseCache) -> None:
+    put(cache, "/a")
+    put(cache, "/b")
+
+    assert cache.delete("/a") is True
+    assert cache.delete("/a") is False
+    assert cache.clear() == 1
+    assert len(cache) == 0
+
+
+def test_prune_expired(cache: ResponseCache, clock: FakeClock) -> None:
+    put(cache, "/a", ttl=1)
+    put(cache, "/b", ttl=100)
+    clock.advance(2)
+
+    assert cache.prune_expired() == 1
+    assert list(cache.keys()) == ["/b"]
+
+
+def test_age_is_whole_seconds_since_storage(clock: FakeClock) -> None:
+    entry = CachedResponse(200, (), b"", stored_at=clock(), expires_at=clock() + 60)
+    clock.advance(12.7)
+    assert entry.age(clock()) == 12
+
+
+def test_dirty_tracking_survives_concurrent_writes(cache: ResponseCache) -> None:
+    assert not cache.dirty
+    put(cache, "/a")
+    assert cache.dirty
+
+    version_being_saved = cache.version
+    put(cache, "/b")  # written while the save is in progress
+    cache.mark_saved(version_being_saved)
+
+    assert cache.dirty
+    cache.mark_saved(cache.version)
+    assert not cache.dirty
+
+
+def test_snapshot_and_restore_round_trip(clock: FakeClock) -> None:
+    source = ResponseCache(max_entries=10, default_ttl=60, clock=clock)
+    put(source, "/a", b"a")
+    clock.advance(1)
+    put(source, "/b", b"b", ttl=1)
+    clock.advance(2)  # /b is now stale
+
+    target = ResponseCache(max_entries=10, default_ttl=60, clock=clock)
+    loaded = target.restore(source.snapshot())
+
+    assert loaded == 1
+    assert list(target.keys()) == ["/a"]
+    assert not target.dirty
+
+
+def test_restore_keeps_the_newest_entries_when_over_capacity(clock: FakeClock) -> None:
+    source = ResponseCache(max_entries=10, default_ttl=60, clock=clock)
+    for key in ("/1", "/2", "/3", "/4"):
+        put(source, key)
+        clock.advance(1)
+
+    target = ResponseCache(max_entries=2, default_ttl=60, clock=clock)
+    target.restore(source.snapshot())
+
+    assert list(target.keys()) == ["/3", "/4"]
+
+
+@pytest.mark.parametrize("kwargs", [{"max_entries": 0}, {"default_ttl": 0}])
+def test_invalid_construction(kwargs: dict[str, float]) -> None:
+    with pytest.raises(ValueError, match="must be"):
+        ResponseCache(**kwargs)  # type: ignore[arg-type]
+
+
+def test_non_positive_ttl_is_rejected(cache: ResponseCache) -> None:
+    with pytest.raises(ValueError, match="ttl must be positive"):
+        put(cache, "/a", ttl=0)
+
+
+def test_hit_ratio_without_lookups_is_zero() -> None:
+    assert CacheStats().hit_ratio == 0.0

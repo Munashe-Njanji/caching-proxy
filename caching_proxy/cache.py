@@ -1,0 +1,224 @@
+"""In-memory response cache with LRU eviction and per-entry expiry."""
+
+from __future__ import annotations
+
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+Clock = Callable[[], float]
+
+
+@dataclass(frozen=True)
+class CachedResponse:
+    """A stored origin response.
+
+    ``headers`` is a list of pairs rather than a dict because HTTP allows a
+    header to appear more than once.
+    """
+
+    status: int
+    headers: tuple[tuple[str, str], ...]
+    body: bytes
+    stored_at: float
+    expires_at: float
+
+    def is_fresh(self, now: float) -> bool:
+        return now < self.expires_at
+
+    def age(self, now: float) -> int:
+        """Whole seconds since the response was stored, for the ``Age`` header."""
+        return max(0, int(now - self.stored_at))
+
+
+@dataclass
+class CacheStats:
+    """Counters describing how well the cache is doing."""
+
+    hits: int = 0
+    misses: int = 0
+    stores: int = 0
+    evictions: int = 0
+    expirations: int = 0
+
+    @property
+    def hit_ratio(self) -> float:
+        lookups = self.hits + self.misses
+        return self.hits / lookups if lookups else 0.0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "hits": self.hits,
+            "misses": self.misses,
+            "stores": self.stores,
+            "evictions": self.evictions,
+            "expirations": self.expirations,
+            "hit_ratio": round(self.hit_ratio, 4),
+        }
+
+
+@dataclass
+class ResponseCache:
+    """A bounded least-recently-used cache of :class:`CachedResponse` objects.
+
+    The cache is not thread-safe. It is designed to be used from a single
+    asyncio event loop, where no two coroutines can touch it at once.
+
+    Args:
+        max_entries: Most responses kept before the least recently used one
+            is evicted.
+        default_ttl: Freshness lifetime used by :meth:`store` when the caller
+            does not pass one.
+        clock: Returns the current time in seconds. Injected so tests can
+            move time forward without sleeping.
+    """
+
+    max_entries: int = 1024
+    default_ttl: float = 300.0
+    clock: Clock = time.time
+    stats: CacheStats = field(default_factory=CacheStats)
+    _entries: OrderedDict[str, CachedResponse] = field(default_factory=OrderedDict, repr=False)
+    _version: int = field(default=0, repr=False)
+    _saved_version: int = field(default=0, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.max_entries < 1:
+            raise ValueError("max_entries must be at least 1")
+        if self.default_ttl <= 0:
+            raise ValueError("default_ttl must be positive")
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._entries
+
+    def keys(self) -> Iterator[str]:
+        return iter(list(self._entries))
+
+    def get(self, key: str) -> CachedResponse | None:
+        """Return the fresh response stored under ``key`` and mark it as recently used.
+
+        A stale entry is removed and reported as a miss.
+        """
+        entry = self._entries.get(key)
+        if entry is None:
+            self.stats.misses += 1
+            return None
+        if not entry.is_fresh(self.clock()):
+            del self._entries[key]
+            self._touch()
+            self.stats.expirations += 1
+            self.stats.misses += 1
+            return None
+        self._entries.move_to_end(key)
+        self.stats.hits += 1
+        return entry
+
+    def store(
+        self,
+        key: str,
+        *,
+        status: int,
+        headers: tuple[tuple[str, str], ...],
+        body: bytes,
+        ttl: float | None = None,
+    ) -> CachedResponse:
+        """Store a response under ``key`` for ``ttl`` seconds and return the entry."""
+        lifetime = self.default_ttl if ttl is None else ttl
+        if lifetime <= 0:
+            raise ValueError("ttl must be positive")
+        now = self.clock()
+        entry = CachedResponse(
+            status=status,
+            headers=tuple(headers),
+            body=body,
+            stored_at=now,
+            expires_at=now + lifetime,
+        )
+        self._entries[key] = entry
+        self._entries.move_to_end(key)
+        self.stats.stores += 1
+        self._evict_overflow()
+        self._touch()
+        return entry
+
+    def delete(self, key: str) -> bool:
+        """Remove ``key``. Return whether it was present."""
+        if self._entries.pop(key, None) is None:
+            return False
+        self._touch()
+        return True
+
+    def clear(self) -> int:
+        """Remove every entry and return how many there were."""
+        count = len(self._entries)
+        self._entries.clear()
+        self._touch()
+        return count
+
+    def prune_expired(self) -> int:
+        """Drop every stale entry and return how many were removed."""
+        now = self.clock()
+        stale = [key for key, entry in self._entries.items() if not entry.is_fresh(now)]
+        for key in stale:
+            del self._entries[key]
+        if stale:
+            self.stats.expirations += len(stale)
+            self._touch()
+        return len(stale)
+
+    def _evict_overflow(self) -> None:
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+            self.stats.evictions += 1
+
+    # Persistence support ---------------------------------------------------
+
+    def _touch(self) -> None:
+        self._version += 1
+
+    @property
+    def version(self) -> int:
+        """A counter that changes whenever the stored entries change."""
+        return self._version
+
+    @property
+    def dirty(self) -> bool:
+        """Whether entries changed since :meth:`mark_saved` was last called."""
+        return self._version != self._saved_version
+
+    def mark_saved(self, version: int) -> None:
+        """Record that the entries as of ``version`` have been persisted.
+
+        Passing the version captured *before* saving means changes made while
+        the save was running still count as unsaved.
+        """
+        self._saved_version = version
+
+    def snapshot(self) -> dict[str, CachedResponse]:
+        """Return the fresh entries, least recently used first."""
+        now = self.clock()
+        return {key: entry for key, entry in self._entries.items() if entry.is_fresh(now)}
+
+    def restore(self, entries: Mapping[str, CachedResponse]) -> int:
+        """Load previously saved entries, skipping stale ones.
+
+        If there are more than ``max_entries``, the most recently stored are
+        kept. Returns how many entries were loaded. Restoring does not make
+        the cache dirty, since the entries came from disk.
+        """
+        now = self.clock()
+        fresh = sorted(
+            ((key, entry) for key, entry in entries.items() if entry.is_fresh(now)),
+            key=lambda item: item[1].stored_at,
+        )
+        for key, entry in fresh[-self.max_entries :]:
+            self._entries[key] = entry
+            self._entries.move_to_end(key)
+        self._evict_overflow()
+        self._touch()
+        self.mark_saved(self._version)
+        return len(self._entries)
