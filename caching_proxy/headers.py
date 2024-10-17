@@ -1,0 +1,180 @@
+"""HTTP header rules: what a proxy must not forward, and what it may cache.
+
+Everything here works on plain ``(name, value)`` pairs so it can be tested
+without a running server.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+
+Headers = Iterable[tuple[str, str]]
+
+#: Headers that describe a single connection and must not be forwarded by a
+#: proxy (RFC 9110, section 7.6.1).
+HOP_BY_HOP = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+
+#: Response headers dropped in addition to hop-by-hop ones. The upstream
+#: client decompresses bodies, so the original encoding and length no longer
+#: describe what is sent on; the server recomputes the length itself.
+_STRIPPED_RESPONSE = HOP_BY_HOP | {"content-encoding", "content-length"}
+
+#: Request headers dropped in addition to hop-by-hop ones. ``Host`` is set
+#: from the origin URL and ``Accept-Encoding`` is chosen by the upstream
+#: client so it only asks for encodings it can decode.
+_STRIPPED_REQUEST = HOP_BY_HOP | {"host", "accept-encoding", "content-length"}
+
+
+def _connection_tokens(headers: list[tuple[str, str]]) -> set[str]:
+    """Extra hop-by-hop header names listed in the ``Connection`` header."""
+    tokens: set[str] = set()
+    for name, value in headers:
+        if name.lower() == "connection":
+            tokens.update(t.strip().lower() for t in value.split(",") if t.strip())
+    return tokens
+
+
+def _filter(headers: Headers, stripped: frozenset[str]) -> list[tuple[str, str]]:
+    pairs = list(headers)
+    drop = stripped | _connection_tokens(pairs)
+    return [(name, value) for name, value in pairs if name.lower() not in drop]
+
+
+def filter_request_headers(headers: Headers) -> list[tuple[str, str]]:
+    """Request headers that are safe to forward to the origin."""
+    return _filter(headers, _STRIPPED_REQUEST)
+
+
+def filter_response_headers(headers: Headers) -> list[tuple[str, str]]:
+    """Response headers that are safe to send back to the client and to cache."""
+    return _filter(headers, _STRIPPED_RESPONSE)
+
+
+def get_header(headers: Headers, name: str) -> str | None:
+    """Return every value of ``name`` joined with commas, or ``None``."""
+    wanted = name.lower()
+    values = [value for key, value in headers if key.lower() == wanted]
+    return ", ".join(values) if values else None
+
+
+@dataclass(frozen=True)
+class CacheControl:
+    """The parts of a ``Cache-Control`` header this proxy acts on."""
+
+    no_store: bool = False
+    no_cache: bool = False
+    private: bool = False
+    max_age: int | None = None
+    s_maxage: int | None = None
+
+
+def _parse_seconds(value: str) -> int | None:
+    try:
+        seconds = int(value.strip().strip('"'))
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
+
+
+def parse_cache_control(value: str | None) -> CacheControl:
+    """Parse a ``Cache-Control`` header value. Unknown directives are ignored."""
+    if not value:
+        return CacheControl()
+    flags: set[str] = set()
+    max_age: int | None = None
+    s_maxage: int | None = None
+    for part in value.split(","):
+        directive, _, argument = part.strip().partition("=")
+        directive = directive.lower()
+        if directive == "max-age":
+            max_age = _parse_seconds(argument)
+        elif directive == "s-maxage":
+            s_maxage = _parse_seconds(argument)
+        elif directive:
+            flags.add(directive)
+    return CacheControl(
+        no_store="no-store" in flags,
+        no_cache="no-cache" in flags,
+        private="private" in flags,
+        max_age=max_age,
+        s_maxage=s_maxage,
+    )
+
+
+def response_ttl(
+    status: int,
+    headers: Headers,
+    *,
+    default_ttl: float,
+    respect_cache_control: bool = True,
+) -> float | None:
+    """How long a response may be cached, or ``None`` if it must not be.
+
+    Only ``200 OK`` responses are cached. When ``respect_cache_control`` is on,
+    the origin can also opt out with ``no-store``, ``no-cache`` or ``private``,
+    shorten or lengthen the lifetime with ``s-maxage`` / ``max-age``, and
+    responses that set cookies or vary on request headers other than
+    ``Accept-Encoding`` are never shared between clients.
+    """
+    if status != 200:
+        return None
+    if not respect_cache_control:
+        return default_ttl
+
+    pairs = list(headers)
+    if get_header(pairs, "set-cookie") is not None:
+        return None
+
+    vary = get_header(pairs, "vary")
+    if vary is not None:
+        fields = {f.strip().lower() for f in vary.split(",") if f.strip()}
+        if fields - {"accept-encoding"}:
+            return None
+
+    directives = parse_cache_control(get_header(pairs, "cache-control"))
+    if directives.no_store or directives.no_cache or directives.private:
+        return None
+    lifetime = directives.s_maxage if directives.s_maxage is not None else directives.max_age
+    if lifetime is None:
+        return default_ttl
+    return float(lifetime) if lifetime > 0 else None
+
+
+def request_allows_cache(method: str, headers: Headers) -> bool:
+    """Whether a client request may be answered from, or stored in, the shared cache.
+
+    Only ``GET`` and ``HEAD`` are cacheable. Requests that carry credentials
+    are passed straight through so one user's response is never served to
+    another, and so are requests that send ``Cache-Control: no-store``.
+    """
+    if method.upper() not in {"GET", "HEAD"}:
+        return False
+    pairs = list(headers)
+    if get_header(pairs, "authorization") is not None or get_header(pairs, "cookie") is not None:
+        return False
+    return not parse_cache_control(get_header(pairs, "cache-control")).no_store
+
+
+def request_wants_fresh(headers: Headers) -> bool:
+    """Whether the client asked for a fresh copy instead of a stored one.
+
+    ``Cache-Control: no-cache`` and the older ``Pragma: no-cache`` both mean
+    "go to the origin"; the new response may still be stored for others.
+    """
+    pairs = list(headers)
+    directives = parse_cache_control(get_header(pairs, "cache-control"))
+    pragma = (get_header(pairs, "pragma") or "").lower()
+    return directives.no_cache or "no-cache" in pragma

@@ -1,0 +1,129 @@
+import pytest
+
+from caching_proxy.headers import (
+    CacheControl,
+    filter_request_headers,
+    filter_response_headers,
+    get_header,
+    parse_cache_control,
+    request_allows_cache,
+    request_wants_fresh,
+    response_ttl,
+)
+
+
+def test_response_filter_drops_hop_by_hop_and_encoding_headers() -> None:
+    headers = [
+        ("Content-Type", "application/json"),
+        ("Content-Encoding", "gzip"),
+        ("Content-Length", "123"),
+        ("Transfer-Encoding", "chunked"),
+        ("Connection", "keep-alive, X-Internal"),
+        ("X-Internal", "secret"),
+        ("Keep-Alive", "timeout=5"),
+        ("Set-Cookie", "a=1"),
+        ("Set-Cookie", "b=2"),
+    ]
+
+    assert filter_response_headers(headers) == [
+        ("Content-Type", "application/json"),
+        ("Set-Cookie", "a=1"),
+        ("Set-Cookie", "b=2"),
+    ]
+
+
+def test_request_filter_drops_host_and_accept_encoding() -> None:
+    headers = [
+        ("Host", "localhost:3000"),
+        ("Accept", "application/json"),
+        ("Accept-Encoding", "br"),
+        ("Proxy-Authorization", "Basic abc"),
+        ("User-Agent", "curl/8"),
+    ]
+
+    assert filter_request_headers(headers) == [
+        ("Accept", "application/json"),
+        ("User-Agent", "curl/8"),
+    ]
+
+
+def test_get_header_is_case_insensitive_and_joins_repeats() -> None:
+    headers = [("vary", "Accept"), ("VARY", "Origin")]
+    assert get_header(headers, "Vary") == "Accept, Origin"
+    assert get_header(headers, "missing") is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, CacheControl()),
+        ("", CacheControl()),
+        ("no-store", CacheControl(no_store=True)),
+        ("public, max-age=60", CacheControl(max_age=60)),
+        ("Private, MAX-AGE=10, s-maxage=30", CacheControl(private=True, max_age=10, s_maxage=30)),
+        ('max-age="15"', CacheControl(max_age=15)),
+        ("max-age=-1, no-cache", CacheControl(no_cache=True)),
+        ("max-age=abc", CacheControl()),
+    ],
+)
+def test_parse_cache_control(value: str | None, expected: CacheControl) -> None:
+    assert parse_cache_control(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "expected"),
+    [
+        (200, [], 300.0),
+        (404, [], None),
+        (301, [], None),
+        (200, [("Cache-Control", "max-age=60")], 60.0),
+        (200, [("Cache-Control", "max-age=60, s-maxage=120")], 120.0),
+        (200, [("Cache-Control", "max-age=0")], None),
+        (200, [("Cache-Control", "no-store")], None),
+        (200, [("Cache-Control", "no-cache")], None),
+        (200, [("Cache-Control", "private, max-age=60")], None),
+        (200, [("Set-Cookie", "session=1")], None),
+        (200, [("Vary", "Accept-Encoding")], 300.0),
+        (200, [("Vary", "Accept-Encoding, Authorization")], None),
+        (200, [("Vary", "*")], None),
+    ],
+)
+def test_response_ttl(status: int, headers: list[tuple[str, str]], expected: float | None) -> None:
+    assert response_ttl(status, headers, default_ttl=300.0) == expected
+
+
+def test_response_ttl_can_ignore_origin_directives() -> None:
+    headers = [("Cache-Control", "no-store"), ("Set-Cookie", "a=1")]
+    assert response_ttl(200, headers, default_ttl=42.0, respect_cache_control=False) == 42.0
+    assert response_ttl(500, headers, default_ttl=42.0, respect_cache_control=False) is None
+
+
+@pytest.mark.parametrize(
+    ("method", "headers", "expected"),
+    [
+        ("GET", [], True),
+        ("head", [], True),
+        ("POST", [], False),
+        ("DELETE", [], False),
+        ("GET", [("Authorization", "Bearer x")], False),
+        ("GET", [("Cookie", "session=1")], False),
+        ("GET", [("Cache-Control", "no-store")], False),
+        ("GET", [("Cache-Control", "max-age=0")], True),
+    ],
+)
+def test_request_allows_cache(method: str, headers: list[tuple[str, str]], expected: bool) -> None:
+    assert request_allows_cache(method, headers) is expected
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ([], False),
+        ([("Cache-Control", "max-age=0")], False),
+        ([("Cache-Control", "no-cache")], True),
+        ([("Cache-Control", "no-store")], False),
+        ([("Pragma", "no-cache")], True),
+    ],
+)
+def test_request_wants_fresh(headers: list[tuple[str, str]], expected: bool) -> None:
+    assert request_wants_fresh(headers) is expected
