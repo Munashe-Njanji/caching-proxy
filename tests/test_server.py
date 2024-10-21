@@ -1,0 +1,370 @@
+"""End-to-end tests: a real proxy in front of a real (local) origin server."""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+from collections import Counter
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from caching_proxy.cache import ResponseCache
+from caching_proxy.config import ProxyConfig
+from caching_proxy.server import create_app
+
+BINARY = bytes(range(256)) * 4
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class Origin:
+    """A small origin server that records every request it receives."""
+
+    def __init__(self) -> None:
+        self.calls: Counter[str] = Counter()
+        self.methods: list[str] = []
+        self.delay = 0.0
+        self.server: TestServer | None = None
+
+        @web.middleware
+        async def record(
+            request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+        ) -> web.StreamResponse:
+            self.calls[request.path_qs] += 1
+            self.methods.append(request.method)
+            return await handler(request)
+
+        self.app = web.Application(middlewares=[record])
+        self.app.router.add_get("/products", self.products)
+        self.app.router.add_get("/no-store", self.no_store)
+        self.app.router.add_get("/private-slow", self.private_slow)
+        self.app.router.add_get("/cookie", self.cookie)
+        self.app.router.add_get("/slow", self.slow)
+        self.app.router.add_get("/image", self.image)
+        self.app.router.add_get("/compressed", self.compressed)
+        self.app.router.add_get("/headers", self.headers)
+        self.app.router.add_get("/redirect", self.redirect)
+        self.app.router.add_get("/raw/{tail:.*}", self.raw)
+        self.app.router.add_post("/echo", self.echo)
+
+    @property
+    def url(self) -> str:
+        assert self.server is not None
+        return str(self.server.make_url("/"))
+
+    async def products(self, request: web.Request) -> web.Response:
+        return web.json_response({"products": ["laptop", "phone"], "query": request.query_string})
+
+    async def no_store(self, request: web.Request) -> web.Response:
+        return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
+
+    async def private_slow(self, request: web.Request) -> web.Response:
+        await asyncio.sleep(self.delay)
+        return web.json_response({"ok": True}, headers={"Cache-Control": "private"})
+
+    async def cookie(self, request: web.Request) -> web.Response:
+        response = web.json_response({"ok": True})
+        response.set_cookie("session", "abc")
+        return response
+
+    async def slow(self, request: web.Request) -> web.Response:
+        await asyncio.sleep(self.delay)
+        return web.json_response({"ok": True})
+
+    async def image(self, request: web.Request) -> web.Response:
+        return web.Response(body=BINARY, content_type="image/png")
+
+    async def compressed(self, request: web.Request) -> web.Response:
+        response = web.Response(text="hello " * 500)
+        response.enable_compression()
+        return response
+
+    async def headers(self, request: web.Request) -> web.Response:
+        return web.json_response(dict(request.headers), headers={"Cache-Control": "no-store"})
+
+    async def redirect(self, request: web.Request) -> web.Response:
+        raise web.HTTPFound("/products")
+
+    async def raw(self, request: web.Request) -> web.Response:
+        return web.json_response({"raw_path": request.raw_path})
+
+    async def echo(self, request: web.Request) -> web.Response:
+        return web.json_response({"method": request.method, "body": await request.text()})
+
+
+ProxyFactory = Callable[..., Awaitable[TestClient]]
+
+
+@pytest.fixture
+async def origin(aiohttp_server: Any) -> Origin:
+    origin = Origin()
+    origin.server = await aiohttp_server(origin.app)
+    return origin
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture
+def make_proxy(
+    aiohttp_client: Any, origin: Origin, tmp_path: Path, clock: FakeClock
+) -> ProxyFactory:
+    async def factory(**overrides: Any) -> TestClient:
+        settings: dict[str, Any] = {
+            "origin": origin.url,
+            "cache_file": str(tmp_path / "cache.json"),
+            "flush_interval": 3600,
+            **overrides,
+        }
+        config = ProxyConfig(**settings)
+        cache = ResponseCache(max_entries=config.max_entries, default_ttl=config.ttl, clock=clock)
+        client: TestClient = await aiohttp_client(create_app(config, cache=cache))
+        return client
+
+    return factory
+
+
+@pytest.fixture
+async def proxy(make_proxy: ProxyFactory) -> TestClient:
+    return await make_proxy()
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port: int = sock.getsockname()[1]
+        return port
+
+
+# Caching behaviour -----------------------------------------------------------
+
+
+async def test_first_request_misses_and_second_hits(proxy: TestClient, origin: Origin) -> None:
+    first = await proxy.get("/products")
+    second = await proxy.get("/products")
+
+    assert first.status == second.status == 200
+    assert first.headers["X-Cache"] == "MISS"
+    assert second.headers["X-Cache"] == "HIT"
+    assert second.headers["Age"] == "0"
+    assert await first.json() == await second.json()
+    assert second.headers["Content-Type"].startswith("application/json")
+    assert origin.calls["/products"] == 1
+
+
+async def test_query_strings_are_part_of_the_cache_key(proxy: TestClient, origin: Origin) -> None:
+    page1 = await proxy.get("/products?page=1")
+    page2 = await proxy.get("/products?page=2")
+    page1_again = await proxy.get("/products?page=1")
+
+    assert (await page1.json())["query"] == "page=1"
+    assert (await page2.json())["query"] == "page=2"
+    assert page2.headers["X-Cache"] == "MISS"
+    assert page1_again.headers["X-Cache"] == "HIT"
+
+
+async def test_entries_expire_after_the_ttl(
+    make_proxy: ProxyFactory, origin: Origin, clock: FakeClock
+) -> None:
+    proxy = await make_proxy(ttl=30)
+    await proxy.get("/products")
+
+    clock.advance(10)
+    assert (await proxy.get("/products")).headers["Age"] == "10"
+
+    clock.advance(25)
+    assert (await proxy.get("/products")).headers["X-Cache"] == "MISS"
+    assert origin.calls["/products"] == 2
+
+
+async def test_least_recently_used_entry_is_evicted(
+    make_proxy: ProxyFactory, origin: Origin
+) -> None:
+    proxy = await make_proxy(max_entries=2)
+    for path in ("/products?a", "/products?b", "/products?a", "/products?c"):
+        await proxy.get(path)
+
+    assert (await proxy.get("/products?a")).headers["X-Cache"] == "HIT"
+    assert (await proxy.get("/products?b")).headers["X-Cache"] == "MISS"
+
+
+@pytest.mark.parametrize("path", ["/missing", "/no-store", "/cookie"])
+async def test_uncacheable_responses_are_not_stored(
+    proxy: TestClient, origin: Origin, path: str
+) -> None:
+    await proxy.get(path)
+    second = await proxy.get(path)
+
+    assert second.headers["X-Cache"] == "MISS"
+    assert origin.calls[path] == 2
+
+
+async def test_origin_directives_can_be_ignored(make_proxy: ProxyFactory, origin: Origin) -> None:
+    proxy = await make_proxy(respect_cache_control=False)
+    await proxy.get("/no-store")
+
+    assert (await proxy.get("/no-store")).headers["X-Cache"] == "HIT"
+
+
+async def test_large_bodies_are_served_but_not_cached(
+    make_proxy: ProxyFactory, origin: Origin
+) -> None:
+    proxy = await make_proxy(max_body_bytes=10)
+    first = await proxy.get("/products")
+    second = await proxy.get("/products")
+
+    assert (await first.json())["products"] == ["laptop", "phone"]
+    assert second.headers["X-Cache"] == "MISS"
+
+
+async def test_binary_bodies_survive_caching(proxy: TestClient) -> None:
+    miss = await proxy.get("/image")
+    hit = await proxy.get("/image")
+
+    assert await miss.read() == BINARY
+    assert await hit.read() == BINARY
+    assert hit.headers["Content-Type"] == "image/png"
+
+
+async def test_compressed_origin_responses_are_relayed_correctly(proxy: TestClient) -> None:
+    for expected in ("MISS", "HIT"):
+        response = await proxy.get("/compressed")
+        assert response.headers["X-Cache"] == expected
+        assert "Content-Encoding" not in response.headers
+        assert await response.text() == "hello " * 500
+
+
+async def test_head_is_answered_from_the_get_cache(proxy: TestClient, origin: Origin) -> None:
+    head_miss = await proxy.head("/products")
+    head_hit = await proxy.head("/products")
+    get_hit = await proxy.get("/products")
+
+    assert head_miss.headers["X-Cache"] == "MISS"
+    assert head_hit.headers["X-Cache"] == "HIT"
+    assert await head_hit.read() == b""
+    assert get_hit.headers["X-Cache"] == "HIT"
+    assert origin.methods == ["GET"]
+
+
+async def test_client_no_cache_forces_a_refresh(proxy: TestClient, origin: Origin) -> None:
+    await proxy.get("/products")
+    refreshed = await proxy.get("/products", headers={"Cache-Control": "no-cache"})
+    after = await proxy.get("/products")
+
+    assert refreshed.headers["X-Cache"] == "MISS"
+    assert after.headers["X-Cache"] == "HIT"
+    assert origin.calls["/products"] == 2
+
+
+# Pass-through behaviour ------------------------------------------------------
+
+
+async def test_non_get_requests_bypass_the_cache(proxy: TestClient, origin: Origin) -> None:
+    for _ in range(2):
+        response = await proxy.post("/echo", data=b"hello")
+        assert response.headers["X-Cache"] == "BYPASS"
+        assert await response.json() == {"method": "POST", "body": "hello"}
+    assert origin.calls["/echo"] == 2
+
+
+async def test_authenticated_requests_bypass_the_cache(proxy: TestClient, origin: Origin) -> None:
+    private = await proxy.get("/products", headers={"Authorization": "Bearer token"})
+    public = await proxy.get("/products")
+
+    assert private.headers["X-Cache"] == "BYPASS"
+    assert public.headers["X-Cache"] == "MISS"
+
+
+async def test_request_headers_are_cleaned_and_annotated(proxy: TestClient, origin: Origin) -> None:
+    response = await proxy.get(
+        "/headers",
+        headers={
+            "X-Custom": "kept",
+            "Proxy-Authorization": "Basic secret",
+            "Accept-Encoding": "br",
+        },
+    )
+    seen = await response.json()
+
+    assert seen["X-Custom"] == "kept"
+    assert "Proxy-Authorization" not in seen
+    assert seen["Accept-Encoding"] != "br"
+    assert seen["Host"] == origin.url.split("://", 1)[1].rstrip("/")
+    assert seen["X-Forwarded-For"] == "127.0.0.1"
+    assert "caching-proxy" in seen["Via"]
+    assert "caching-proxy" in response.headers["Via"]
+
+
+async def test_redirects_are_returned_not_followed(proxy: TestClient) -> None:
+    response = await proxy.get("/redirect", allow_redirects=False)
+
+    assert response.status == 302
+    assert response.headers["Location"] == "/products"
+
+
+async def test_encoded_paths_are_forwarded_unchanged(proxy: TestClient) -> None:
+    response = await proxy.get("/raw/a%2Fb%20c")
+
+    assert (await response.json())["raw_path"] == "/raw/a%2Fb%20c"
+
+
+# Failure handling ------------------------------------------------------------
+
+
+async def test_unreachable_origin_returns_502(make_proxy: ProxyFactory) -> None:
+    proxy = await make_proxy(origin=f"http://127.0.0.1:{free_port()}")
+
+    response = await proxy.get("/products")
+
+    assert response.status == 502
+    assert "error" in await response.json()
+
+
+async def test_slow_origin_returns_504(make_proxy: ProxyFactory, origin: Origin) -> None:
+    origin.delay = 1.0
+    proxy = await make_proxy(upstream_timeout=0.2)
+
+    response = await proxy.get("/slow")
+
+    assert response.status == 504
+
+
+# Persistence and admin -------------------------------------------------------
+
+
+async def test_cache_survives_a_restart(make_proxy: ProxyFactory, origin: Origin) -> None:
+    first = await make_proxy()
+    await first.get("/products")
+    await first.close()
+
+    second = await make_proxy()
+    response = await second.get("/products")
+
+    assert response.headers["X-Cache"] == "HIT"
+    assert origin.calls["/products"] == 1
+
+
+async def test_cache_can_be_memory_only(
+    make_proxy: ProxyFactory, origin: Origin, tmp_path: Path
+) -> None:
+    proxy = await make_proxy(cache_file=None)
+    await proxy.get("/products")
+    await proxy.close()
+
+    assert not (tmp_path / "cache.json").exists()

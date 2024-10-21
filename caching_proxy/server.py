@@ -1,0 +1,266 @@
+"""The aiohttp application: forwarding requests and caching responses."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from multidict import CIMultiDict
+from yarl import URL
+
+from caching_proxy import __version__
+from caching_proxy.cache import CachedResponse, ResponseCache
+from caching_proxy.config import ProxyConfig
+from caching_proxy.headers import (
+    filter_request_headers,
+    filter_response_headers,
+    request_allows_cache,
+    request_wants_fresh,
+    response_ttl,
+)
+from caching_proxy.storage import JsonFileStore
+
+logger = logging.getLogger(__name__)
+
+VIA = f"1.1 caching-proxy/{__version__}"
+
+#: Request headers the proxy rewrites itself rather than copying from the client.
+_FORWARDING_HEADERS = frozenset({"via", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"})
+
+
+@dataclass(frozen=True)
+class UpstreamResponse:
+    """A response read in full from the origin, with unsafe headers removed."""
+
+    status: int
+    headers: tuple[tuple[str, str], ...]
+    body: bytes
+
+
+@dataclass
+class ProxyState:
+    """Everything the request handlers share, stored on the application."""
+
+    config: ProxyConfig
+    cache: ResponseCache
+    store: JsonFileStore | None
+    session: ClientSession | None = None
+    started_at: float = field(default_factory=time.time)
+    bypassed: int = 0
+    upstream_errors: int = 0
+
+
+STATE = web.AppKey("caching_proxy_state", ProxyState)
+
+
+def create_app(config: ProxyConfig, *, cache: ResponseCache | None = None) -> web.Application:
+    """Build the proxy application.
+
+    Args:
+        config: Validated proxy settings.
+        cache: Cache to use instead of a new one built from ``config``.
+            Mainly useful in tests, to inject a fake clock.
+    """
+    state = ProxyState(
+        config=config,
+        cache=(
+            cache
+            if cache is not None
+            else ResponseCache(max_entries=config.max_entries, default_ttl=config.ttl)
+        ),
+        store=JsonFileStore(config.cache_file) if config.cache_file else None,
+    )
+    app = web.Application()
+    app[STATE] = state
+    app.cleanup_ctx.append(_lifespan)
+
+    app.router.add_route("*", "/{tail:.*}", handle_proxy)
+    return app
+
+
+def run(config: ProxyConfig) -> None:
+    """Serve the proxy until interrupted (Ctrl+C or SIGTERM), then shut down cleanly."""
+    logger.info(
+        "Forwarding http://%s:%d to %s (ttl=%ss, max_entries=%d, cache_file=%s)",
+        config.host,
+        config.port,
+        config.origin,
+        config.ttl,
+        config.max_entries,
+        config.cache_file or "disabled",
+    )
+    web.run_app(
+        create_app(config),
+        host=config.host,
+        port=config.port,
+        print=lambda message: logger.info(message.strip("=\n ")),
+    )
+
+
+# Lifecycle -------------------------------------------------------------------
+
+
+async def _lifespan(app: web.Application) -> AsyncIterator[None]:
+    """Open shared resources on startup and release them on shutdown."""
+    state = app[STATE]
+    if state.store is not None:
+        entries = await asyncio.to_thread(state.store.load)
+        loaded = state.cache.restore(entries)
+        logger.info("Loaded %d cached responses from %s", loaded, state.store.path)
+
+    state.session = ClientSession(timeout=ClientTimeout(total=state.config.upstream_timeout))
+    flusher = asyncio.create_task(_flush_periodically(state))
+    try:
+        yield
+    finally:
+        flusher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await flusher
+        await state.session.close()
+        state.session = None
+        await _flush(state)
+
+
+async def _flush(state: ProxyState) -> None:
+    """Save the cache to disk if it changed since the last save."""
+    if state.store is None or not state.cache.dirty:
+        return
+    version = state.cache.version
+    snapshot = state.cache.snapshot()
+    try:
+        await asyncio.to_thread(state.store.save, snapshot)
+    except OSError:
+        logger.exception("Could not save the cache to %s", state.store.path)
+        return
+    state.cache.mark_saved(version)
+    logger.debug("Saved %d cached responses to %s", len(snapshot), state.store.path)
+
+
+async def _flush_periodically(state: ProxyState) -> None:
+    while True:
+        await asyncio.sleep(state.config.flush_interval)
+        state.cache.prune_expired()
+        await _flush(state)
+
+
+# Proxying --------------------------------------------------------------------
+
+
+async def handle_proxy(request: web.Request) -> web.Response:
+    """Answer a client request from the cache or by forwarding it to the origin."""
+    state = request.app[STATE]
+    method = request.method
+    target = request.raw_path  # path and query string exactly as the client sent them
+    client_headers = list(request.headers.items())
+    upstream_headers = _upstream_headers(request)
+
+    try:
+        if not request_allows_cache(method, client_headers):
+            state.bypassed += 1
+            body = await request.read()
+            upstream = await _fetch(state, method, target, upstream_headers, body)
+            logger.info("BYPASS %s %s -> %d", method, target, upstream.status)
+            return _respond(upstream, cache_status="BYPASS")
+
+        if not request_wants_fresh(client_headers):
+            cached = state.cache.get(target)
+            if cached is not None:
+                logger.info("HIT %s %s", method, target)
+                return _respond(cached, cache_status="HIT", age=cached.age(state.cache.clock()))
+
+        upstream, _ = await _fetch_and_store(state, target, upstream_headers)
+        return _respond(upstream, cache_status="MISS")
+    except asyncio.TimeoutError:
+        state.upstream_errors += 1
+        logger.warning("Origin timed out for %s %s", method, target)
+        return _error(504, "The origin server did not respond in time.")
+    except ClientError as exc:
+        state.upstream_errors += 1
+        logger.warning("Origin request failed for %s %s: %s", method, target, exc)
+        return _error(502, "The origin server could not be reached.")
+
+
+async def _fetch_and_store(
+    state: ProxyState, key: str, headers: list[tuple[str, str]]
+) -> tuple[UpstreamResponse, bool]:
+    """Fetch ``key`` from the origin and cache it if allowed. Returns ``(response, stored)``."""
+    upstream = await _fetch(state, "GET", key, headers, b"")
+    config = state.config
+    ttl = response_ttl(
+        upstream.status,
+        upstream.headers,
+        default_ttl=config.ttl,
+        respect_cache_control=config.respect_cache_control,
+    )
+    if ttl is None or len(upstream.body) > config.max_body_bytes:
+        logger.info("MISS GET %s -> %d (not cacheable)", key, upstream.status)
+        return upstream, False
+    state.cache.store(
+        key, status=upstream.status, headers=upstream.headers, body=upstream.body, ttl=ttl
+    )
+    logger.info("MISS GET %s -> %d (cached for %ds)", key, upstream.status, ttl)
+    return upstream, True
+
+
+async def _fetch(
+    state: ProxyState,
+    method: str,
+    target: str,
+    headers: list[tuple[str, str]],
+    body: bytes,
+) -> UpstreamResponse:
+    """Send one request to the origin and read the whole response."""
+    session = state.session
+    if session is None:
+        raise RuntimeError("the proxy is not running")
+    url = URL(state.config.origin + target, encoded=True)
+    async with session.request(
+        method,
+        url,
+        headers=CIMultiDict(headers),
+        data=body or None,
+        allow_redirects=False,
+    ) as response:
+        payload = await response.read()
+        return UpstreamResponse(
+            status=response.status,
+            headers=tuple(filter_response_headers(response.headers.items())),
+            body=payload,
+        )
+
+
+def _upstream_headers(request: web.Request) -> list[tuple[str, str]]:
+    """The client's headers, cleaned for forwarding, plus standard proxy headers."""
+    headers = [
+        (name, value)
+        for name, value in filter_request_headers(request.headers.items())
+        if name.lower() not in _FORWARDING_HEADERS
+    ]
+    client = request.remote or "unknown"
+    prior_for = request.headers.get("X-Forwarded-For")
+    prior_via = request.headers.get("Via")
+    headers.append(("X-Forwarded-For", f"{prior_for}, {client}" if prior_for else client))
+    headers.append(("X-Forwarded-Host", request.host))
+    headers.append(("X-Forwarded-Proto", request.scheme))
+    headers.append(("Via", f"{prior_via}, {VIA}" if prior_via else VIA))
+    return headers
+
+
+def _respond(
+    source: UpstreamResponse | CachedResponse, *, cache_status: str, age: int | None = None
+) -> web.Response:
+    headers: CIMultiDict[str] = CIMultiDict(source.headers)
+    headers["X-Cache"] = cache_status
+    headers.add("Via", VIA)
+    if age is not None:
+        headers["Age"] = str(age)
+    return web.Response(status=source.status, body=source.body or None, headers=headers)
+
+
+def _error(status: int, message: str) -> web.Response:
+    return web.json_response({"error": message}, status=status, headers={"Via": VIA})
