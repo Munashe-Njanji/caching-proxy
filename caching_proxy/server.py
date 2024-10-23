@@ -1,4 +1,4 @@
-"""The aiohttp application: forwarding requests and caching responses."""
+"""The aiohttp application: forwarding, caching and the admin endpoints."""
 
 from __future__ import annotations
 
@@ -79,6 +79,10 @@ def create_app(config: ProxyConfig, *, cache: ResponseCache | None = None) -> we
     app[STATE] = state
     app.cleanup_ctx.append(_lifespan)
 
+    prefix = config.admin_prefix
+    app.router.add_get(f"{prefix}/health", handle_health)
+    app.router.add_get(f"{prefix}/stats", handle_stats)
+    app.router.add_delete(f"{prefix}/cache", handle_purge)
     app.router.add_route("*", "/{tail:.*}", handle_proxy)
     return app
 
@@ -264,3 +268,47 @@ def _respond(
 
 def _error(status: int, message: str) -> web.Response:
     return web.json_response({"error": message}, status=status, headers={"Via": VIA})
+
+
+# Admin endpoints -------------------------------------------------------------
+
+
+async def handle_health(request: web.Request) -> web.Response:
+    """Liveness check for load balancers and container orchestrators."""
+    return web.json_response({"status": "ok", "version": __version__})
+
+
+async def handle_stats(request: web.Request) -> web.Response:
+    """Cache and traffic counters, for debugging and dashboards."""
+    state = request.app[STATE]
+    return web.json_response(
+        {
+            "version": __version__,
+            "origin": state.config.origin,
+            "uptime_seconds": round(time.time() - state.started_at, 1),
+            "cache": {
+                "entries": len(state.cache),
+                "max_entries": state.cache.max_entries,
+                "default_ttl": state.cache.default_ttl,
+                **state.cache.stats.as_dict(),
+            },
+            "requests": {
+                "bypassed": state.bypassed,
+                "upstream_errors": state.upstream_errors,
+            },
+            "persistence": {
+                "file": str(state.store.path) if state.store else None,
+                "unsaved_changes": state.cache.dirty,
+            },
+        }
+    )
+
+
+async def handle_purge(request: web.Request) -> web.Response:
+    """Drop one entry (``?key=/path``) or the whole cache, and persist the change."""
+    state = request.app[STATE]
+    key = request.query.get("key")
+    removed = int(state.cache.delete(key)) if key is not None else state.cache.clear()
+    await _flush(state)
+    logger.info("Purged %d cached responses", removed)
+    return web.json_response({"removed": removed})

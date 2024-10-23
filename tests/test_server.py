@@ -343,6 +343,8 @@ async def test_slow_origin_returns_504(make_proxy: ProxyFactory, origin: Origin)
     response = await proxy.get("/slow")
 
     assert response.status == 504
+    stats = await (await proxy.get("/__proxy/stats")).json()
+    assert stats["requests"]["upstream_errors"] == 1
 
 
 # Persistence and admin -------------------------------------------------------
@@ -368,3 +370,41 @@ async def test_cache_can_be_memory_only(
     await proxy.close()
 
     assert not (tmp_path / "cache.json").exists()
+
+
+async def test_health_endpoint(proxy: TestClient) -> None:
+    response = await proxy.get("/__proxy/health")
+
+    assert response.status == 200
+    assert (await response.json())["status"] == "ok"
+
+
+async def test_stats_endpoint_reports_hits_and_misses(proxy: TestClient) -> None:
+    await proxy.get("/products")
+    await proxy.get("/products")
+
+    stats = await (await proxy.get("/__proxy/stats")).json()
+
+    assert stats["cache"]["entries"] == 1
+    assert stats["cache"]["hits"] == 1
+    assert stats["cache"]["misses"] == 1
+    assert stats["cache"]["hit_ratio"] == 0.5
+
+
+async def test_purge_one_key_or_everything(proxy: TestClient, origin: Origin) -> None:
+    await proxy.get("/products")
+    await proxy.get("/image")
+
+    one = await proxy.delete("/__proxy/cache", params={"key": "/products"})
+    assert await one.json() == {"removed": 1}
+    assert (await proxy.get("/products")).headers["X-Cache"] == "MISS"
+    assert (await proxy.get("/image")).headers["X-Cache"] == "HIT"
+
+    everything = await proxy.delete("/__proxy/cache")
+    assert await everything.json() == {"removed": 2}
+
+
+async def test_admin_prefix_is_configurable(make_proxy: ProxyFactory) -> None:
+    proxy = await make_proxy(admin_prefix="/_admin")
+
+    assert (await proxy.get("/_admin/health")).status == 200
