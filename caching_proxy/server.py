@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -50,7 +51,9 @@ class ProxyState:
     cache: ResponseCache
     store: JsonFileStore | None
     session: ClientSession | None = None
+    inflight: dict[str, asyncio.Task[tuple[UpstreamResponse, bool]]] = field(default_factory=dict)
     started_at: float = field(default_factory=time.time)
+    coalesced: int = 0
     bypassed: int = 0
     upstream_errors: int = 0
 
@@ -125,6 +128,8 @@ async def _lifespan(app: web.Application) -> AsyncIterator[None]:
         flusher.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await flusher
+        for task in list(state.inflight.values()):
+            task.cancel()
         await state.session.close()
         state.session = None
         await _flush(state)
@@ -177,7 +182,7 @@ async def handle_proxy(request: web.Request) -> web.Response:
                 logger.info("HIT %s %s", method, target)
                 return _respond(cached, cache_status="HIT", age=cached.age(state.cache.clock()))
 
-        upstream, _ = await _fetch_and_store(state, target, upstream_headers)
+        upstream = await _fetch_shared(state, target, upstream_headers)
         return _respond(upstream, cache_status="MISS")
     except asyncio.TimeoutError:
         state.upstream_errors += 1
@@ -187,6 +192,44 @@ async def handle_proxy(request: web.Request) -> web.Response:
         state.upstream_errors += 1
         logger.warning("Origin request failed for %s %s: %s", method, target, exc)
         return _error(502, "The origin server could not be reached.")
+
+
+async def _fetch_shared(
+    state: ProxyState, key: str, headers: list[tuple[str, str]]
+) -> UpstreamResponse:
+    """Fetch ``key`` once even if many clients miss on it at the same moment.
+
+    The first request starts a background task that fetches and caches the
+    response; requests that arrive while it runs wait for the same task
+    instead of each hitting the origin. The task is shielded so a client
+    disconnecting does not cancel the fetch for everyone else.
+    """
+    task = state.inflight.get(key)
+    if task is not None:
+        state.coalesced += 1
+        upstream, stored = await asyncio.shield(task)
+        if stored:
+            return upstream
+        # The response was not shareable (for example it varies on request
+        # headers), so this client needs its own copy.
+        return await _fetch(state, "GET", key, headers, b"")
+
+    task = asyncio.create_task(_fetch_and_store(state, key, headers))
+    state.inflight[key] = task
+    task.add_done_callback(functools.partial(_forget_inflight, state.inflight, key))
+    upstream, _ = await asyncio.shield(task)
+    return upstream
+
+
+def _forget_inflight(
+    inflight: dict[str, asyncio.Task[tuple[UpstreamResponse, bool]]],
+    key: str,
+    task: asyncio.Task[tuple[UpstreamResponse, bool]],
+) -> None:
+    if inflight.get(key) is task:
+        del inflight[key]
+    if not task.cancelled():
+        task.exception()  # mark any error as retrieved; the waiters handle it
 
 
 async def _fetch_and_store(
@@ -293,8 +336,10 @@ async def handle_stats(request: web.Request) -> web.Response:
                 **state.cache.stats.as_dict(),
             },
             "requests": {
+                "coalesced": state.coalesced,
                 "bypassed": state.bypassed,
                 "upstream_errors": state.upstream_errors,
+                "in_flight": len(state.inflight),
             },
             "persistence": {
                 "file": str(state.store.path) if state.store else None,

@@ -324,6 +324,31 @@ async def test_encoded_paths_are_forwarded_unchanged(proxy: TestClient) -> None:
     assert (await response.json())["raw_path"] == "/raw/a%2Fb%20c"
 
 
+# Concurrency -----------------------------------------------------------------
+
+
+async def test_concurrent_misses_are_coalesced(proxy: TestClient, origin: Origin) -> None:
+    origin.delay = 0.2
+
+    responses = await asyncio.gather(*(proxy.get("/slow") for _ in range(5)))
+
+    assert [r.status for r in responses] == [200] * 5
+    assert origin.calls["/slow"] == 1
+    stats = await (await proxy.get("/__proxy/stats")).json()
+    assert stats["requests"]["coalesced"] == 4
+
+
+async def test_uncacheable_coalesced_responses_are_fetched_per_client(
+    proxy: TestClient, origin: Origin
+) -> None:
+    origin.delay = 0.2
+
+    responses = await asyncio.gather(*(proxy.get("/private-slow") for _ in range(3)))
+
+    assert [r.status for r in responses] == [200] * 3
+    assert origin.calls["/private-slow"] == 3
+
+
 # Failure handling ------------------------------------------------------------
 
 
