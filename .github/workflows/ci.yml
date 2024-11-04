@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint and type-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Ruff lint
+        run: ruff check --output-format=github .
+      - name: Ruff format
+        run: ruff format --check .
+      - name: Mypy (strict)
+        run: mypy caching_proxy
+
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Run tests with coverage
+        run: pytest --cov --cov-report=term-missing --cov-report=xml
+      - name: Upload coverage report
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+
+  smoke:
+    name: Smoke test the installed command
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the package
+        run: python -m pip install .
+      - name: Proxy a local origin and check X-Cache
+        run: |
+          python -m http.server 8000 --bind 127.0.0.1 --directory . &
+          caching-proxy --port 3000 --origin http://127.0.0.1:8000 --no-persist &
+          for _ in $(seq 1 30); do
+            curl -sf http://127.0.0.1:3000/__proxy/health >/dev/null && break
+            sleep 0.5
+          done
+          curl -sSf -D - -o /dev/null http://127.0.0.1:3000/README.md | tee first.txt
+          curl -sSf -D - -o /dev/null http://127.0.0.1:3000/README.md | tee second.txt
+          grep -qi '^x-cache: MISS' first.txt
+          grep -qi '^x-cache: HIT' second.txt
+          caching-proxy-client http://127.0.0.1:3000 /README.md /LICENSE
