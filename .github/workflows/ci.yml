@@ -81,3 +81,21 @@ jobs:
           grep -qi '^x-cache: MISS' first.txt
           grep -qi '^x-cache: HIT' second.txt
           caching-proxy-client http://127.0.0.1:3000 /README.md /LICENSE
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -t caching-proxy:ci .
+      - name: Check the container starts and reports healthy
+        run: |
+          docker run -d --name proxy -p 3000:3000 \
+            -e CACHING_PROXY_ORIGIN=https://example.com caching-proxy:ci
+          for _ in $(seq 1 30); do
+            curl -sf http://127.0.0.1:3000/__proxy/health && exit 0
+            sleep 1
+          done
+          docker logs proxy
+          exit 1
