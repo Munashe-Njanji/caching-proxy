@@ -1,0 +1,29 @@
+name: Bug report
+description: Something in the proxy behaves differently from what you expected.
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Include the request you sent and the response you got, with the X-Cache header.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can we reproduce it?
+      placeholder: |
+        caching-proxy --port 3000 --origin https://dummyjson.com
+        curl -i http://localhost:3000/products
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `caching-proxy --version` and `python --version`.
