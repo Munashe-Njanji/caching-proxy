@@ -53,6 +53,9 @@ class ProxyConfig:
         upstream_timeout: Total seconds allowed for one origin request.
         respect_cache_control: Honour the origin's ``Cache-Control``,
             ``Vary`` and ``Set-Cookie`` headers when deciding what to cache.
+        follow_redirects: Follow origin redirects and return (and cache) the
+            final response, as the client would see it. When off, redirects
+            are passed back to the client unchanged.
         flush_interval: Seconds between background saves of the cache file.
         admin_prefix: Path prefix of the built-in health, stats and purge
             endpoints.
@@ -67,6 +70,7 @@ class ProxyConfig:
     cache_file: str | None = DEFAULT_CACHE_FILE
     upstream_timeout: float = DEFAULT_UPSTREAM_TIMEOUT
     respect_cache_control: bool = True
+    follow_redirects: bool = True
     flush_interval: float = DEFAULT_FLUSH_INTERVAL
     admin_prefix: str = DEFAULT_ADMIN_PREFIX
 

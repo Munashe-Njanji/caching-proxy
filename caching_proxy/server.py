@@ -271,7 +271,7 @@ async def _fetch(
         url,
         headers=CIMultiDict(headers),
         data=body or None,
-        allow_redirects=False,
+        allow_redirects=state.config.follow_redirects,
     ) as response:
         payload = await response.read()
         return UpstreamResponse(

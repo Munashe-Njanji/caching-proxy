@@ -120,6 +120,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="cache every 200 response for --ttl, whatever the origin's headers say",
     )
     parser.add_argument(
+        "--no-follow-redirects",
+        action="store_true",
+        default=_env_flag("NO_FOLLOW_REDIRECTS"),
+        help="pass origin redirects back to the client instead of following them",
+    )
+    parser.add_argument(
         "--admin-prefix",
         default=_env("ADMIN_PREFIX", DEFAULT_ADMIN_PREFIX),
         help="path prefix of the health, stats and purge endpoints",
@@ -184,6 +190,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cache_file=cache_file,
             upstream_timeout=args.upstream_timeout,
             respect_cache_control=not args.ignore_cache_control,
+            follow_redirects=not args.no_follow_redirects,
             flush_interval=args.flush_interval,
             admin_prefix=args.admin_prefix,
         )

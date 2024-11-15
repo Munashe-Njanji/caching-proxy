@@ -42,6 +42,13 @@ def test_serving_builds_a_config_from_flags(captured_run: list[ProxyConfig]) -> 
     assert config.ttl == 60
     assert config.cache_file is None
     assert config.respect_cache_control is True
+    assert config.follow_redirects is True
+
+
+def test_redirect_following_can_be_turned_off(captured_run: list[ProxyConfig]) -> None:
+    cli.main(["--origin", "https://dummyjson.com", "--no-follow-redirects"])
+
+    assert captured_run[0].follow_redirects is False
 
 
 def test_environment_variables_supply_defaults(

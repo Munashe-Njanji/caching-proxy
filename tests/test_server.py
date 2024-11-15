@@ -311,11 +311,27 @@ async def test_request_headers_are_cleaned_and_annotated(proxy: TestClient, orig
     assert "caching-proxy" in response.headers["Via"]
 
 
-async def test_redirects_are_returned_not_followed(proxy: TestClient) -> None:
+async def test_redirects_are_followed_and_cached_by_default(
+    proxy: TestClient, origin: Origin
+) -> None:
+    first = await proxy.get("/redirect", allow_redirects=False)
+    second = await proxy.get("/redirect", allow_redirects=False)
+
+    assert first.status == 200
+    assert (await first.json())["products"] == ["laptop", "phone"]
+    assert first.headers["X-Cache"] == "MISS"
+    assert second.headers["X-Cache"] == "HIT"
+    assert origin.calls["/redirect"] == 1
+
+
+async def test_redirects_can_be_passed_through(make_proxy: ProxyFactory) -> None:
+    proxy = await make_proxy(follow_redirects=False)
+
     response = await proxy.get("/redirect", allow_redirects=False)
 
     assert response.status == 302
     assert response.headers["Location"] == "/products"
+    assert response.headers["X-Cache"] == "MISS"
 
 
 async def test_encoded_paths_are_forwarded_unchanged(proxy: TestClient) -> None:
