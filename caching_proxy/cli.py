@@ -9,8 +9,10 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
+import urllib.request
 from collections.abc import Sequence
 
 from caching_proxy import __version__
@@ -146,12 +148,35 @@ def build_parser() -> argparse.ArgumentParser:
         "--clear-cache",
         action="store_true",
         help=(
-            "empty the cache file and exit; to clear a running proxy, send "
-            "DELETE <admin-prefix>/cache instead"
+            "empty the cache of the proxy running on --host/--port, if there is one, "
+            "and the cache file, then exit"
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
+
+
+def purge_running_proxy(
+    host: str, port: int, admin_prefix: str, *, timeout: float = 2.0
+) -> int | None:
+    """Ask a proxy listening on ``host:port`` to empty its in-memory cache.
+
+    Returns how many responses it removed, or ``None`` if no caching proxy
+    answered. Uses only the standard library, so ``--clear-cache`` works
+    without starting the HTTP stack.
+    """
+    target = "127.0.0.1" if host in {"", "0.0.0.0", "::"} else host
+    if ":" in target and not target.startswith("["):
+        target = f"[{target}]"
+    prefix = "/" + admin_prefix.strip("/")
+    request = urllib.request.Request(f"http://{target}:{port}{prefix}/cache", method="DELETE")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    removed = data.get("removed") if isinstance(data, dict) else None
+    return removed if isinstance(removed, int) else None
 
 
 def configure_logging(level: str, log_file: str | None = None) -> None:
@@ -170,10 +195,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     cache_file: str | None = None if args.no_persist else args.cache_file
 
     if args.clear_cache:
-        if cache_file is None:
-            parser.error("--clear-cache needs a cache file, so it cannot be used with --no-persist")
-        removed = JsonFileStore(cache_file).clear()
-        print(f"Cleared {removed} cached response(s) from {cache_file}")
+        # Clear a running proxy first: it saves its (now empty) cache to the
+        # file, so clearing the file second leaves both empty either way.
+        from_proxy = purge_running_proxy(args.host, args.port, args.admin_prefix)
+        if from_proxy is not None:
+            print(f"Cleared {from_proxy} cached response(s) from the proxy on port {args.port}")
+        if cache_file is not None:
+            removed = JsonFileStore(cache_file).clear()
+            print(f"Cleared {removed} cached response(s) from {cache_file}")
+        elif from_proxy is None:
+            parser.error(
+                f"no caching proxy answered on port {args.port}, and --no-persist "
+                "leaves no cache file to clear"
+            )
         return 0
 
     if not args.origin:

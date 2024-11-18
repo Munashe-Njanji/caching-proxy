@@ -1,7 +1,13 @@
+import json
 import os
+import socket
 import sys
+import threading
 import types
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -73,9 +79,70 @@ def test_log_level_is_case_insensitive(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cli.build_parser().parse_args([]).log_level == "DEBUG"
 
 
-def test_clear_cache_needs_neither_port_nor_origin(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port: int = sock.getsockname()[1]
+        return port
+
+
+class FakeProxy(BaseHTTPRequestHandler):
+    """Stands in for a running caching proxy's purge endpoint."""
+
+    requests: ClassVar[list[str]] = []
+
+    def do_DELETE(self) -> None:
+        FakeProxy.requests.append(self.path)
+        body = json.dumps({"removed": 3}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def running_proxy() -> Iterator[int]:
+    FakeProxy.requests = []
+    server = HTTPServer(("127.0.0.1", 0), FakeProxy)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server.server_address[1]
+    server.shutdown()
+    server.server_close()
+
+
+def test_purge_running_proxy(running_proxy: int) -> None:
+    assert cli.purge_running_proxy("0.0.0.0", running_proxy, "__proxy/") == 3
+    assert FakeProxy.requests == ["/__proxy/cache"]
+
+
+def test_purge_returns_none_when_nothing_is_listening() -> None:
+    assert cli.purge_running_proxy("127.0.0.1", free_port(), "/__proxy") is None
+
+
+def test_clear_cache_empties_a_running_proxy_and_the_file(
+    running_proxy: int, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    path = tmp_path / "cache.json"
+    JsonFileStore(path).save({"/a": CachedResponse(200, (), b"x", stored_at=0, expires_at=1e12)})
+
+    code = cli.main(["--clear-cache", "--port", str(running_proxy), "--cache-file", str(path)])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert f"Cleared 3 cached response(s) from the proxy on port {running_proxy}" in out
+    assert "Cleared 1 cached response(s) from" in out
+    assert JsonFileStore(path).load() == {}
+
+
+def test_clear_cache_needs_neither_port_nor_origin(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "purge_running_proxy", lambda *args, **kwargs: None)
     path = tmp_path / "cache.json"
     entry = CachedResponse(200, (), b"x", stored_at=0, expires_at=1e12)
     JsonFileStore(path).save({"/a": entry, "/b": entry})
@@ -92,7 +159,7 @@ def test_clear_cache_needs_neither_port_nor_origin(
         ([], "--origin is required"),
         (["--origin", "dummyjson.com"], "absolute http(s) URL"),
         (["--origin", "https://x.test", "--port", "0"], "port must be between"),
-        (["--clear-cache", "--no-persist"], "cannot be used with --no-persist"),
+        (["--clear-cache", "--no-persist", "--port", "1"], "no caching proxy answered"),
         (["--origin", "https://x.test", "--log-level", "loud"], "invalid choice"),
     ],
 )
