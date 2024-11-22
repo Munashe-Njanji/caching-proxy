@@ -32,6 +32,10 @@ class CachedResponse:
         """Whole seconds since the response was stored, for the ``Age`` header."""
         return max(0, int(now - self.stored_at))
 
+    def ttl_remaining(self, now: float) -> int:
+        """Whole seconds until the response goes stale (0 once it has)."""
+        return max(0, int(self.expires_at - now))
+
 
 @dataclass
 class CacheStats:

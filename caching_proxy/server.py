@@ -20,6 +20,7 @@ from caching_proxy.config import ProxyConfig
 from caching_proxy.headers import (
     filter_request_headers,
     filter_response_headers,
+    format_cache_status,
     request_allows_cache,
     request_wants_fresh,
     response_ttl,
@@ -43,6 +44,15 @@ class UpstreamResponse:
     body: bytes
 
 
+@dataclass(frozen=True)
+class FetchOutcome:
+    """The result of a (possibly shared) origin fetch for a cacheable request."""
+
+    response: UpstreamResponse
+    stored: bool
+    collapsed: bool = False
+
+
 @dataclass
 class ProxyState:
     """Everything the request handlers share, stored on the application."""
@@ -51,7 +61,7 @@ class ProxyState:
     cache: ResponseCache
     store: JsonFileStore | None
     session: ClientSession | None = None
-    inflight: dict[str, asyncio.Task[tuple[UpstreamResponse, bool]]] = field(default_factory=dict)
+    inflight: dict[str, asyncio.Task[FetchOutcome]] = field(default_factory=dict)
     started_at: float = field(default_factory=time.time)
     coalesced: int = 0
     bypassed: int = 0
@@ -174,16 +184,25 @@ async def handle_proxy(request: web.Request) -> web.Response:
             body = await request.read()
             upstream = await _fetch(state, method, target, upstream_headers, body)
             logger.info("BYPASS %s %s -> %d", method, target, upstream.status)
-            return _respond(upstream, cache_status="BYPASS")
+            reason = "bypass" if method in {"GET", "HEAD"} else "method"
+            return _respond(upstream, "BYPASS", detail=format_cache_status(fwd=reason))
 
-        if not request_wants_fresh(client_headers):
+        wants_fresh = request_wants_fresh(client_headers)
+        if not wants_fresh:
             cached = state.cache.get(target)
             if cached is not None:
+                now = state.cache.clock()
                 logger.info("HIT %s %s", method, target)
-                return _respond(cached, cache_status="HIT", age=cached.age(state.cache.clock()))
+                detail = format_cache_status(hit=True, ttl=cached.ttl_remaining(now))
+                return _respond(cached, "HIT", age=cached.age(now), detail=detail)
 
-        upstream = await _fetch_shared(state, target, upstream_headers)
-        return _respond(upstream, cache_status="MISS")
+        outcome = await _fetch_shared(state, target, upstream_headers)
+        detail = format_cache_status(
+            fwd="request" if wants_fresh else "miss",
+            stored=outcome.stored,
+            collapsed=outcome.collapsed,
+        )
+        return _respond(outcome.response, "MISS", detail=detail)
     except asyncio.TimeoutError:
         state.upstream_errors += 1
         logger.warning("Origin timed out for %s %s", method, target)
@@ -196,7 +215,7 @@ async def handle_proxy(request: web.Request) -> web.Response:
 
 async def _fetch_shared(
     state: ProxyState, key: str, headers: list[tuple[str, str]]
-) -> UpstreamResponse:
+) -> FetchOutcome:
     """Fetch ``key`` once even if many clients miss on it at the same moment.
 
     The first request starts a background task that fetches and caches the
@@ -207,24 +226,24 @@ async def _fetch_shared(
     task = state.inflight.get(key)
     if task is not None:
         state.coalesced += 1
-        upstream, stored = await asyncio.shield(task)
-        if stored:
-            return upstream
+        shared = await asyncio.shield(task)
+        if shared.stored:
+            return FetchOutcome(shared.response, stored=True, collapsed=True)
         # The response was not shareable (for example it varies on request
         # headers), so this client needs its own copy.
-        return await _fetch(state, "GET", key, headers, b"")
+        own = await _fetch(state, "GET", key, headers, b"")
+        return FetchOutcome(own, stored=False)
 
     task = asyncio.create_task(_fetch_and_store(state, key, headers))
     state.inflight[key] = task
     task.add_done_callback(functools.partial(_forget_inflight, state.inflight, key))
-    upstream, _ = await asyncio.shield(task)
-    return upstream
+    return await asyncio.shield(task)
 
 
 def _forget_inflight(
-    inflight: dict[str, asyncio.Task[tuple[UpstreamResponse, bool]]],
+    inflight: dict[str, asyncio.Task[FetchOutcome]],
     key: str,
-    task: asyncio.Task[tuple[UpstreamResponse, bool]],
+    task: asyncio.Task[FetchOutcome],
 ) -> None:
     if inflight.get(key) is task:
         del inflight[key]
@@ -234,8 +253,8 @@ def _forget_inflight(
 
 async def _fetch_and_store(
     state: ProxyState, key: str, headers: list[tuple[str, str]]
-) -> tuple[UpstreamResponse, bool]:
-    """Fetch ``key`` from the origin and cache it if allowed. Returns ``(response, stored)``."""
+) -> FetchOutcome:
+    """Fetch ``key`` from the origin and cache it if the rules allow."""
     upstream = await _fetch(state, "GET", key, headers, b"")
     config = state.config
     ttl = response_ttl(
@@ -246,12 +265,12 @@ async def _fetch_and_store(
     )
     if ttl is None or len(upstream.body) > config.max_body_bytes:
         logger.info("MISS GET %s -> %d (not cacheable)", key, upstream.status)
-        return upstream, False
+        return FetchOutcome(upstream, stored=False)
     state.cache.store(
         key, status=upstream.status, headers=upstream.headers, body=upstream.body, ttl=ttl
     )
     logger.info("MISS GET %s -> %d (cached for %ds)", key, upstream.status, ttl)
-    return upstream, True
+    return FetchOutcome(upstream, stored=True)
 
 
 async def _fetch(
@@ -299,10 +318,16 @@ def _upstream_headers(request: web.Request) -> list[tuple[str, str]]:
 
 
 def _respond(
-    source: UpstreamResponse | CachedResponse, *, cache_status: str, age: int | None = None
+    source: UpstreamResponse | CachedResponse,
+    cache_status: str,
+    *,
+    detail: str,
+    age: int | None = None,
 ) -> web.Response:
+    """Build the client response with ``X-Cache`` (HIT, MISS or BYPASS) and ``Cache-Status``."""
     headers: CIMultiDict[str] = CIMultiDict(source.headers)
     headers["X-Cache"] = cache_status
+    headers["Cache-Status"] = detail
     headers.add("Via", VIA)
     if age is not None:
         headers["Age"] = str(age)

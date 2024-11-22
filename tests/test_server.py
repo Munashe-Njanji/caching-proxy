@@ -272,6 +272,24 @@ async def test_client_no_cache_forces_a_refresh(proxy: TestClient, origin: Origi
     assert origin.calls["/products"] == 2
 
 
+async def test_cache_status_header_explains_each_response(
+    proxy: TestClient, origin: Origin
+) -> None:
+    miss = await proxy.get("/products")
+    hit = await proxy.get("/products")
+    refreshed = await proxy.get("/products", headers={"Cache-Control": "no-cache"})
+    uncacheable = await proxy.get("/no-store")
+    posted = await proxy.post("/echo", data=b"x")
+    authed = await proxy.get("/products", headers={"Authorization": "Bearer t"})
+
+    assert miss.headers["Cache-Status"] == "caching-proxy; fwd=miss; stored"
+    assert hit.headers["Cache-Status"] == "caching-proxy; hit; ttl=300"
+    assert refreshed.headers["Cache-Status"] == "caching-proxy; fwd=request; stored"
+    assert uncacheable.headers["Cache-Status"] == "caching-proxy; fwd=miss"
+    assert posted.headers["Cache-Status"] == "caching-proxy; fwd=method"
+    assert authed.headers["Cache-Status"] == "caching-proxy; fwd=bypass"
+
+
 # Pass-through behaviour ------------------------------------------------------
 
 
@@ -352,6 +370,11 @@ async def test_concurrent_misses_are_coalesced(proxy: TestClient, origin: Origin
     assert origin.calls["/slow"] == 1
     stats = await (await proxy.get("/__proxy/stats")).json()
     assert stats["requests"]["coalesced"] == 4
+    statuses = sorted(r.headers["Cache-Status"] for r in responses)
+    assert (
+        statuses
+        == ["caching-proxy; fwd=miss; stored"] + ["caching-proxy; fwd=miss; stored; collapsed"] * 4
+    )
 
 
 async def test_uncacheable_coalesced_responses_are_fetched_per_client(

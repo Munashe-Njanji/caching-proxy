@@ -153,6 +153,40 @@ def response_ttl(
     return float(lifetime) if lifetime > 0 else None
 
 
+#: The cache's name in the ``Cache-Status`` header (RFC 9211).
+CACHE_STATUS_NAME = "caching-proxy"
+
+
+def format_cache_status(
+    *,
+    hit: bool = False,
+    fwd: str | None = None,
+    ttl: int | None = None,
+    stored: bool = False,
+    collapsed: bool = False,
+) -> str:
+    """Build a ``Cache-Status`` header value as defined by RFC 9211.
+
+    ``X-Cache`` only says hit or miss. ``Cache-Status`` is the standard way to
+    say *why*: ``fwd`` names the reason the request went to the origin
+    (``miss``, ``request``, ``method``, ``bypass``, ``stale``), ``ttl`` is
+    the remaining freshness of a hit, ``stored`` says the response was
+    cached, and ``collapsed`` says it was shared with another request.
+    """
+    parts = [CACHE_STATUS_NAME]
+    if hit:
+        parts.append("hit")
+    if fwd:
+        parts.append(f"fwd={fwd}")
+    if ttl is not None:
+        parts.append(f"ttl={ttl}")
+    if stored:
+        parts.append("stored")
+    if collapsed:
+        parts.append("collapsed")
+    return "; ".join(parts)
+
+
 def request_allows_cache(method: str, headers: Headers) -> bool:
     """Whether a client request may be answered from, or stored in, the shared cache.
 

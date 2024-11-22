@@ -4,6 +4,7 @@ from caching_proxy.headers import (
     CacheControl,
     filter_request_headers,
     filter_response_headers,
+    format_cache_status,
     get_header,
     parse_cache_control,
     request_allows_cache,
@@ -127,3 +128,20 @@ def test_request_allows_cache(method: str, headers: list[tuple[str, str]], expec
 )
 def test_request_wants_fresh(headers: list[tuple[str, str]], expected: bool) -> None:
     assert request_wants_fresh(headers) is expected
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"hit": True, "ttl": 42}, "caching-proxy; hit; ttl=42"),
+        ({"fwd": "miss", "stored": True}, "caching-proxy; fwd=miss; stored"),
+        (
+            {"fwd": "miss", "stored": True, "collapsed": True},
+            "caching-proxy; fwd=miss; stored; collapsed",
+        ),
+        ({"fwd": "method"}, "caching-proxy; fwd=method"),
+        ({"hit": True, "fwd": "stale", "ttl": 0}, "caching-proxy; hit; fwd=stale; ttl=0"),
+    ],
+)
+def test_format_cache_status(kwargs: dict[str, object], expected: str) -> None:
+    assert format_cache_status(**kwargs) == expected  # type: ignore[arg-type]

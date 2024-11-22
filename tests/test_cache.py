@@ -117,6 +117,9 @@ def test_age_is_whole_seconds_since_storage(clock: FakeClock) -> None:
     entry = CachedResponse(200, (), b"", stored_at=clock(), expires_at=clock() + 60)
     clock.advance(12.7)
     assert entry.age(clock()) == 12
+    assert entry.ttl_remaining(clock()) == 47
+    clock.advance(100)
+    assert entry.ttl_remaining(clock()) == 0
 
 
 def test_dirty_tracking_survives_concurrent_writes(cache: ResponseCache) -> None:
