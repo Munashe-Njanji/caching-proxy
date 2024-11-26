@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 Headers = Iterable[tuple[str, str]]
 
@@ -151,6 +153,54 @@ def response_ttl(
     if lifetime is None:
         return default_ttl
     return float(lifetime) if lifetime > 0 else None
+
+
+#: Request headers that make a GET conditional (RFC 9110, section 13).
+CONDITIONAL_REQUEST_HEADERS = frozenset({"if-none-match", "if-modified-since"})
+
+
+def _opaque_tag(tag: str) -> str:
+    """An entity tag without its weak marker, for weak comparison."""
+    tag = tag.strip()
+    return tag[2:] if tag.startswith("W/") else tag
+
+
+def _parse_http_date(value: str) -> datetime | None:
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def is_not_modified(request_headers: Headers, response_headers: Headers) -> bool:
+    """Whether a client's conditional GET is satisfied by a response it already has.
+
+    ``If-None-Match`` is checked against the response's ``ETag`` using weak
+    comparison, and takes precedence; otherwise ``If-Modified-Since`` is
+    compared with ``Last-Modified``. When this returns ``True`` the client
+    can be sent ``304 Not Modified`` instead of the body.
+    """
+    request_pairs = list(request_headers)
+    response_pairs = list(response_headers)
+
+    if_none_match = get_header(request_pairs, "if-none-match")
+    if if_none_match is not None:
+        etag = get_header(response_pairs, "etag")
+        if etag is None:
+            return False
+        if if_none_match.strip() == "*":
+            return True
+        wanted = {_opaque_tag(tag) for tag in if_none_match.split(",") if tag.strip()}
+        return _opaque_tag(etag) in wanted
+
+    if_modified_since = get_header(request_pairs, "if-modified-since")
+    last_modified = get_header(response_pairs, "last-modified")
+    if not if_modified_since or not last_modified:
+        return False
+    since = _parse_http_date(if_modified_since)
+    modified = _parse_http_date(last_modified)
+    return since is not None and modified is not None and modified <= since
 
 
 #: The cache's name in the ``Cache-Status`` header (RFC 9211).

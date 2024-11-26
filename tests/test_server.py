@@ -38,6 +38,7 @@ class Origin:
         self.calls: Counter[str] = Counter()
         self.methods: list[str] = []
         self.delay = 0.0
+        self.conditional_headers_seen = False
         self.server: TestServer | None = None
 
         @web.middleware
@@ -58,6 +59,7 @@ class Origin:
         self.app.router.add_get("/compressed", self.compressed)
         self.app.router.add_get("/headers", self.headers)
         self.app.router.add_get("/redirect", self.redirect)
+        self.app.router.add_get("/etag", self.etag)
         self.app.router.add_get("/raw/{tail:.*}", self.raw)
         self.app.router.add_post("/echo", self.echo)
 
@@ -95,6 +97,15 @@ class Origin:
 
     async def headers(self, request: web.Request) -> web.Response:
         return web.json_response(dict(request.headers), headers={"Cache-Control": "no-store"})
+
+    async def etag(self, request: web.Request) -> web.Response:
+        self.conditional_headers_seen = any(
+            name in request.headers for name in ("If-None-Match", "If-Modified-Since")
+        )
+        return web.json_response(
+            {"version": 1},
+            headers={"ETag": '"v1"', "Last-Modified": "Wed, 21 Oct 2026 07:28:00 GMT"},
+        )
 
     async def redirect(self, request: web.Request) -> web.Response:
         raise web.HTTPFound("/products")
@@ -288,6 +299,38 @@ async def test_cache_status_header_explains_each_response(
     assert uncacheable.headers["Cache-Status"] == "caching-proxy; fwd=miss"
     assert posted.headers["Cache-Status"] == "caching-proxy; fwd=method"
     assert authed.headers["Cache-Status"] == "caching-proxy; fwd=bypass"
+
+
+async def test_conditional_get_on_a_hit_returns_304(proxy: TestClient) -> None:
+    await proxy.get("/etag")
+
+    matching = await proxy.get("/etag", headers={"If-None-Match": '"v1"'})
+    stale_tag = await proxy.get("/etag", headers={"If-None-Match": '"v0"'})
+    by_date = await proxy.get(
+        "/etag", headers={"If-Modified-Since": "Thu, 22 Oct 2026 00:00:00 GMT"}
+    )
+
+    assert matching.status == 304
+    assert matching.headers["X-Cache"] == "HIT"
+    assert matching.headers["ETag"] == '"v1"'
+    assert await matching.read() == b""
+    assert stale_tag.status == 200
+    assert await stale_tag.json() == {"version": 1}
+    assert by_date.status == 304
+
+
+async def test_conditional_get_on_a_miss_still_fills_the_cache(
+    proxy: TestClient, origin: Origin
+) -> None:
+    first = await proxy.get("/etag", headers={"If-None-Match": '"v1"'})
+    second = await proxy.get("/etag")
+
+    assert first.status == 304
+    assert first.headers["X-Cache"] == "MISS"
+    assert origin.conditional_headers_seen is False
+    assert second.status == 200
+    assert second.headers["X-Cache"] == "HIT"
+    assert await second.json() == {"version": 1}
 
 
 # Pass-through behaviour ------------------------------------------------------

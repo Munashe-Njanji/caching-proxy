@@ -18,9 +18,11 @@ from caching_proxy import __version__
 from caching_proxy.cache import CachedResponse, ResponseCache
 from caching_proxy.config import ProxyConfig
 from caching_proxy.headers import (
+    CONDITIONAL_REQUEST_HEADERS,
     filter_request_headers,
     filter_response_headers,
     format_cache_status,
+    is_not_modified,
     request_allows_cache,
     request_wants_fresh,
     response_ttl,
@@ -33,6 +35,11 @@ VIA = f"1.1 caching-proxy/{__version__}"
 
 #: Request headers the proxy rewrites itself rather than copying from the client.
 _FORWARDING_HEADERS = frozenset({"via", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"})
+
+#: Headers a 304 Not Modified response repeats from the full response (RFC 9110, 15.4.5).
+_NOT_MODIFIED_HEADERS = frozenset(
+    {"cache-control", "content-location", "date", "etag", "expires", "last-modified", "vary"}
+)
 
 
 @dataclass(frozen=True)
@@ -65,6 +72,7 @@ class ProxyState:
     started_at: float = field(default_factory=time.time)
     coalesced: int = 0
     bypassed: int = 0
+    not_modified: int = 0
     upstream_errors: int = 0
 
 
@@ -194,15 +202,22 @@ async def handle_proxy(request: web.Request) -> web.Response:
                 now = state.cache.clock()
                 logger.info("HIT %s %s", method, target)
                 detail = format_cache_status(hit=True, ttl=cached.ttl_remaining(now))
-                return _respond(cached, "HIT", age=cached.age(now), detail=detail)
+                return _answer(state, cached, client_headers, "HIT", detail, cached.age(now))
 
-        outcome = await _fetch_shared(state, target, upstream_headers)
+        # The client's own validators are evaluated here, not by the origin,
+        # so the shared fetch always brings back a full, cacheable response.
+        unconditional = [
+            (name, value)
+            for name, value in upstream_headers
+            if name.lower() not in CONDITIONAL_REQUEST_HEADERS
+        ]
+        outcome = await _fetch_shared(state, target, unconditional)
         detail = format_cache_status(
             fwd="request" if wants_fresh else "miss",
             stored=outcome.stored,
             collapsed=outcome.collapsed,
         )
-        return _respond(outcome.response, "MISS", detail=detail)
+        return _answer(state, outcome.response, client_headers, "MISS", detail)
     except asyncio.TimeoutError:
         state.upstream_errors += 1
         logger.warning("Origin timed out for %s %s", method, target)
@@ -334,6 +349,29 @@ def _respond(
     return web.Response(status=source.status, body=source.body or None, headers=headers)
 
 
+def _answer(
+    state: ProxyState,
+    source: UpstreamResponse | CachedResponse,
+    client_headers: list[tuple[str, str]],
+    cache_status: str,
+    detail: str,
+    age: int | None = None,
+) -> web.Response:
+    """Send ``source`` in full, or ``304 Not Modified`` if the client already has it."""
+    if source.status == 200 and is_not_modified(client_headers, source.headers):
+        state.not_modified += 1
+        headers: CIMultiDict[str] = CIMultiDict(
+            (name, value) for name, value in source.headers if name.lower() in _NOT_MODIFIED_HEADERS
+        )
+        headers["X-Cache"] = cache_status
+        headers["Cache-Status"] = detail
+        headers.add("Via", VIA)
+        if age is not None:
+            headers["Age"] = str(age)
+        return web.Response(status=304, headers=headers)
+    return _respond(source, cache_status, detail=detail, age=age)
+
+
 def _error(status: int, message: str) -> web.Response:
     return web.json_response({"error": message}, status=status, headers={"Via": VIA})
 
@@ -363,6 +401,7 @@ async def handle_stats(request: web.Request) -> web.Response:
             "requests": {
                 "coalesced": state.coalesced,
                 "bypassed": state.bypassed,
+                "not_modified": state.not_modified,
                 "upstream_errors": state.upstream_errors,
                 "in_flight": len(state.inflight),
             },

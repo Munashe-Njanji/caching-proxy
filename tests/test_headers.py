@@ -6,6 +6,7 @@ from caching_proxy.headers import (
     filter_response_headers,
     format_cache_status,
     get_header,
+    is_not_modified,
     parse_cache_control,
     request_allows_cache,
     request_wants_fresh,
@@ -145,3 +146,33 @@ def test_request_wants_fresh(headers: list[tuple[str, str]], expected: bool) -> 
 )
 def test_format_cache_status(kwargs: dict[str, object], expected: str) -> None:
     assert format_cache_status(**kwargs) == expected  # type: ignore[arg-type]
+
+
+LAST_MODIFIED = "Wed, 21 Oct 2026 07:28:00 GMT"
+VALIDATORS = [("ETag", 'W/"v1"'), ("Last-Modified", LAST_MODIFIED)]
+
+
+@pytest.mark.parametrize(
+    ("request_headers", "expected"),
+    [
+        ([], False),
+        ([("If-None-Match", '"v1"')], True),
+        ([("If-None-Match", 'W/"v1"')], True),
+        ([("If-None-Match", '"v0", "v1"')], True),
+        ([("If-None-Match", "*")], True),
+        ([("If-None-Match", '"v2"')], False),
+        # If-None-Match wins even when If-Modified-Since would match.
+        ([("If-None-Match", '"v2"'), ("If-Modified-Since", LAST_MODIFIED)], False),
+        ([("If-Modified-Since", LAST_MODIFIED)], True),
+        ([("If-Modified-Since", "Thu, 22 Oct 2026 07:28:00 GMT")], True),
+        ([("If-Modified-Since", "Tue, 20 Oct 2026 07:28:00 GMT")], False),
+        ([("If-Modified-Since", "not a date")], False),
+    ],
+)
+def test_is_not_modified(request_headers: list[tuple[str, str]], expected: bool) -> None:
+    assert is_not_modified(request_headers, VALIDATORS) is expected
+
+
+def test_is_not_modified_needs_a_validator_on_the_response() -> None:
+    assert is_not_modified([("If-None-Match", "*")], []) is False
+    assert is_not_modified([("If-Modified-Since", LAST_MODIFIED)], []) is False
