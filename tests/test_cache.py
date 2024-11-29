@@ -46,6 +46,7 @@ def test_miss_then_hit(cache: ResponseCache) -> None:
         "stores": 1,
         "evictions": 0,
         "expirations": 0,
+        "stale_hits": 0,
         "hit_ratio": 0.5,
     }
 
@@ -163,9 +164,38 @@ def test_restore_keeps_the_newest_entries_when_over_capacity(clock: FakeClock) -
     assert list(target.keys()) == ["/3", "/4"]
 
 
-@pytest.mark.parametrize("kwargs", [{"max_entries": 0}, {"default_ttl": 0}])
+def test_stale_entries_are_kept_for_the_stale_window(clock: FakeClock) -> None:
+    cache = ResponseCache(default_ttl=10, stale_window=30, clock=clock)
+    put(cache, "/a", b"old")
+
+    assert cache.get_stale("/a") is None  # still fresh, nothing stale to serve
+
+    clock.advance(15)
+    assert cache.get("/a") is None  # stale responses are never normal hits
+    stale = cache.get_stale("/a")
+    assert stale is not None
+    assert stale.body == b"old"
+    assert cache.stats.stale_hits == 1
+    assert "/a" in cache.snapshot()
+
+    clock.advance(30)
+    assert cache.get_stale("/a") is None
+    assert cache.get("/a") is None
+    assert "/a" not in cache
+
+
+def test_prune_respects_the_stale_window(clock: FakeClock) -> None:
+    cache = ResponseCache(default_ttl=10, stale_window=30, clock=clock)
+    put(cache, "/a")
+    clock.advance(20)
+    assert cache.prune_expired() == 0
+    clock.advance(20)
+    assert cache.prune_expired() == 1
+
+
+@pytest.mark.parametrize("kwargs", [{"max_entries": 0}, {"default_ttl": 0}, {"stale_window": -1}])
 def test_invalid_construction(kwargs: dict[str, float]) -> None:
-    with pytest.raises(ValueError, match="must be"):
+    with pytest.raises(ValueError, match="must"):
         ResponseCache(**kwargs)  # type: ignore[arg-type]
 
 

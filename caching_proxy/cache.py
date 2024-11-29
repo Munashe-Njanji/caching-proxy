@@ -46,6 +46,7 @@ class CacheStats:
     stores: int = 0
     evictions: int = 0
     expirations: int = 0
+    stale_hits: int = 0
 
     @property
     def hit_ratio(self) -> float:
@@ -59,6 +60,7 @@ class CacheStats:
             "stores": self.stores,
             "evictions": self.evictions,
             "expirations": self.expirations,
+            "stale_hits": self.stale_hits,
             "hit_ratio": round(self.hit_ratio, 4),
         }
 
@@ -77,11 +79,15 @@ class ResponseCache:
             does not pass one.
         clock: Returns the current time in seconds. Injected so tests can
             move time forward without sleeping.
+        stale_window: Seconds a response is kept after it goes stale, so it
+            can still be served by :meth:`get_stale` if the origin fails.
+            ``0`` drops responses as soon as they expire.
     """
 
     max_entries: int = 1024
     default_ttl: float = 300.0
     clock: Clock = time.time
+    stale_window: float = 0.0
     stats: CacheStats = field(default_factory=CacheStats)
     _entries: OrderedDict[str, CachedResponse] = field(default_factory=OrderedDict, repr=False)
     _version: int = field(default=0, repr=False)
@@ -92,6 +98,8 @@ class ResponseCache:
             raise ValueError("max_entries must be at least 1")
         if self.default_ttl <= 0:
             raise ValueError("default_ttl must be positive")
+        if self.stale_window < 0:
+            raise ValueError("stale_window must not be negative")
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -102,23 +110,40 @@ class ResponseCache:
     def keys(self) -> Iterator[str]:
         return iter(list(self._entries))
 
+    def _retained(self, entry: CachedResponse, now: float) -> bool:
+        """Whether ``entry`` is fresh, or stale but still inside the stale window."""
+        return now < entry.expires_at + self.stale_window
+
     def get(self, key: str) -> CachedResponse | None:
         """Return the fresh response stored under ``key`` and mark it as recently used.
 
-        A stale entry is removed and reported as a miss.
+        A stale entry counts as a miss. It is kept for :meth:`get_stale` while
+        it is inside the stale window, and removed after that.
         """
         entry = self._entries.get(key)
         if entry is None:
             self.stats.misses += 1
             return None
-        if not entry.is_fresh(self.clock()):
-            del self._entries[key]
-            self._touch()
-            self.stats.expirations += 1
+        now = self.clock()
+        if not entry.is_fresh(now):
             self.stats.misses += 1
+            if not self._retained(entry, now):
+                del self._entries[key]
+                self._touch()
+                self.stats.expirations += 1
             return None
         self._entries.move_to_end(key)
         self.stats.hits += 1
+        return entry
+
+    def get_stale(self, key: str) -> CachedResponse | None:
+        """Return a stale response still inside the stale window, for use when the origin fails."""
+        entry = self._entries.get(key)
+        if entry is None or entry.is_fresh(self.clock()):
+            return None
+        if not self._retained(entry, self.clock()):
+            return None
+        self.stats.stale_hits += 1
         return entry
 
     def store(
@@ -164,9 +189,9 @@ class ResponseCache:
         return count
 
     def prune_expired(self) -> int:
-        """Drop every stale entry and return how many were removed."""
+        """Drop every entry past its stale window and return how many were removed."""
         now = self.clock()
-        stale = [key for key, entry in self._entries.items() if not entry.is_fresh(now)]
+        stale = [key for key, entry in self._entries.items() if not self._retained(entry, now)]
         for key in stale:
             del self._entries[key]
         if stale:
@@ -203,12 +228,12 @@ class ResponseCache:
         self._saved_version = version
 
     def snapshot(self) -> dict[str, CachedResponse]:
-        """Return the fresh entries, least recently used first."""
+        """Return the entries worth keeping, least recently used first."""
         now = self.clock()
-        return {key: entry for key, entry in self._entries.items() if entry.is_fresh(now)}
+        return {key: entry for key, entry in self._entries.items() if self._retained(entry, now)}
 
     def restore(self, entries: Mapping[str, CachedResponse]) -> int:
-        """Load previously saved entries, skipping stale ones.
+        """Load previously saved entries, skipping those past their stale window.
 
         If there are more than ``max_entries``, the most recently stored are
         kept. Returns how many entries were loaded. Restoring does not make
@@ -216,7 +241,7 @@ class ResponseCache:
         """
         now = self.clock()
         fresh = sorted(
-            ((key, entry) for key, entry in entries.items() if entry.is_fresh(now)),
+            ((key, entry) for key, entry in entries.items() if self._retained(entry, now)),
             key=lambda item: item[1].stored_at,
         )
         for key, entry in fresh[-self.max_entries :]:

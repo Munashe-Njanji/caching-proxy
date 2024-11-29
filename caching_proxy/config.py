@@ -56,6 +56,9 @@ class ProxyConfig:
         follow_redirects: Follow origin redirects and return (and cache) the
             final response, as the client would see it. When off, redirects
             are passed back to the client unchanged.
+        stale_if_error: Seconds a response may still be served after it goes
+            stale when the origin is down, times out or answers with a 5xx.
+            ``0`` turns this off.
         flush_interval: Seconds between background saves of the cache file.
         admin_prefix: Path prefix of the built-in health, stats and purge
             endpoints.
@@ -71,6 +74,7 @@ class ProxyConfig:
     upstream_timeout: float = DEFAULT_UPSTREAM_TIMEOUT
     respect_cache_control: bool = True
     follow_redirects: bool = True
+    stale_if_error: float = 0.0
     flush_interval: float = DEFAULT_FLUSH_INTERVAL
     admin_prefix: str = DEFAULT_ADMIN_PREFIX
 
@@ -86,6 +90,8 @@ class ProxyConfig:
             raise ConfigError(f"max_body_bytes must not be negative, got {self.max_body_bytes}")
         if self.upstream_timeout <= 0:
             raise ConfigError(f"upstream_timeout must be positive, got {self.upstream_timeout}")
+        if self.stale_if_error < 0:
+            raise ConfigError(f"stale_if_error must not be negative, got {self.stale_if_error}")
         if self.flush_interval <= 0:
             raise ConfigError(f"flush_interval must be positive, got {self.flush_interval}")
         prefix = "/" + self.admin_prefix.strip("/")

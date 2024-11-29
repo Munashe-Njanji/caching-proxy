@@ -122,6 +122,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="cache every 200 response for --ttl, whatever the origin's headers say",
     )
     parser.add_argument(
+        "--stale-if-error",
+        type=float,
+        default=_env("STALE_IF_ERROR", 0),
+        help=(
+            "seconds a stale response may still be served when the origin fails "
+            "or answers 5xx; 0 turns this off"
+        ),
+    )
+    parser.add_argument(
         "--no-follow-redirects",
         action="store_true",
         default=_env_flag("NO_FOLLOW_REDIRECTS"),
@@ -225,6 +234,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             upstream_timeout=args.upstream_timeout,
             respect_cache_control=not args.ignore_cache_control,
             follow_redirects=not args.no_follow_redirects,
+            stale_if_error=args.stale_if_error,
             flush_interval=args.flush_interval,
             admin_prefix=args.admin_prefix,
         )

@@ -39,6 +39,7 @@ class Origin:
         self.methods: list[str] = []
         self.delay = 0.0
         self.conditional_headers_seen = False
+        self.broken = False
         self.server: TestServer | None = None
 
         @web.middleware
@@ -47,6 +48,8 @@ class Origin:
         ) -> web.StreamResponse:
             self.calls[request.path_qs] += 1
             self.methods.append(request.method)
+            if self.broken:
+                return web.Response(status=503, text="maintenance")
             return await handler(request)
 
         self.app = web.Application(middlewares=[record])
@@ -452,6 +455,62 @@ async def test_slow_origin_returns_504(make_proxy: ProxyFactory, origin: Origin)
     assert response.status == 504
     stats = await (await proxy.get("/__proxy/stats")).json()
     assert stats["requests"]["upstream_errors"] == 1
+
+
+async def test_stale_copy_is_served_when_the_origin_fails(
+    make_proxy: ProxyFactory, origin: Origin, clock: FakeClock
+) -> None:
+    proxy = await make_proxy(ttl=10, stale_if_error=60)
+    await proxy.get("/products")
+    clock.advance(30)  # stale, but inside the 60 s window
+    origin.broken = True
+
+    response = await proxy.get("/products")
+
+    assert response.status == 200
+    assert response.headers["X-Cache"] == "HIT"
+    assert response.headers["Cache-Status"] == "caching-proxy; hit; fwd=stale; ttl=0"
+    assert response.headers["Age"] == "30"
+    assert (await response.json())["products"] == ["laptop", "phone"]
+
+
+async def test_stale_copy_is_served_when_the_origin_is_unreachable(
+    make_proxy: ProxyFactory, origin: Origin, clock: FakeClock
+) -> None:
+    proxy = await make_proxy(ttl=10, stale_if_error=60, upstream_timeout=0.2)
+    await proxy.get("/slow")
+    clock.advance(30)
+    origin.delay = 1.0
+
+    response = await proxy.get("/slow")
+
+    assert response.status == 200
+    assert response.headers["X-Cache"] == "HIT"
+
+
+async def test_without_stale_if_error_failures_are_passed_on(
+    make_proxy: ProxyFactory, origin: Origin, clock: FakeClock
+) -> None:
+    proxy = await make_proxy(ttl=10)
+    await proxy.get("/products")
+    clock.advance(30)
+    origin.broken = True
+
+    response = await proxy.get("/products")
+
+    assert response.status == 503
+    assert response.headers["X-Cache"] == "MISS"
+
+
+async def test_stale_window_has_an_end(
+    make_proxy: ProxyFactory, origin: Origin, clock: FakeClock
+) -> None:
+    proxy = await make_proxy(ttl=10, stale_if_error=60)
+    await proxy.get("/products")
+    clock.advance(100)
+    origin.broken = True
+
+    assert (await proxy.get("/products")).status == 503
 
 
 # Persistence and admin -------------------------------------------------------

@@ -92,7 +92,11 @@ def create_app(config: ProxyConfig, *, cache: ResponseCache | None = None) -> we
         cache=(
             cache
             if cache is not None
-            else ResponseCache(max_entries=config.max_entries, default_ttl=config.ttl)
+            else ResponseCache(
+                max_entries=config.max_entries,
+                default_ttl=config.ttl,
+                stale_window=config.stale_if_error,
+            )
         ),
         store=JsonFileStore(config.cache_file) if config.cache_file else None,
     )
@@ -185,9 +189,11 @@ async def handle_proxy(request: web.Request) -> web.Response:
     target = request.raw_path  # path and query string exactly as the client sent them
     client_headers = list(request.headers.items())
     upstream_headers = _upstream_headers(request)
+    cacheable = request_allows_cache(method, client_headers)
+    wants_fresh = cacheable and request_wants_fresh(client_headers)
 
     try:
-        if not request_allows_cache(method, client_headers):
+        if not cacheable:
             state.bypassed += 1
             body = await request.read()
             upstream = await _fetch(state, method, target, upstream_headers, body)
@@ -195,7 +201,6 @@ async def handle_proxy(request: web.Request) -> web.Response:
             reason = "bypass" if method in {"GET", "HEAD"} else "method"
             return _respond(upstream, "BYPASS", detail=format_cache_status(fwd=reason))
 
-        wants_fresh = request_wants_fresh(client_headers)
         if not wants_fresh:
             cached = state.cache.get(target)
             if cached is not None:
@@ -212,6 +217,10 @@ async def handle_proxy(request: web.Request) -> web.Response:
             if name.lower() not in CONDITIONAL_REQUEST_HEADERS
         ]
         outcome = await _fetch_shared(state, target, unconditional)
+        if outcome.response.status >= 500 and not wants_fresh:
+            stale = _serve_stale(state, target, client_headers)
+            if stale is not None:
+                return stale
         detail = format_cache_status(
             fwd="request" if wants_fresh else "miss",
             stored=outcome.stored,
@@ -221,11 +230,30 @@ async def handle_proxy(request: web.Request) -> web.Response:
     except asyncio.TimeoutError:
         state.upstream_errors += 1
         logger.warning("Origin timed out for %s %s", method, target)
-        return _error(504, "The origin server did not respond in time.")
+        status, message = 504, "The origin server did not respond in time."
     except ClientError as exc:
         state.upstream_errors += 1
         logger.warning("Origin request failed for %s %s: %s", method, target, exc)
-        return _error(502, "The origin server could not be reached.")
+        status, message = 502, "The origin server could not be reached."
+
+    if cacheable and not wants_fresh:
+        stale = _serve_stale(state, target, client_headers)
+        if stale is not None:
+            return stale
+    return _error(status, message)
+
+
+def _serve_stale(
+    state: ProxyState, key: str, client_headers: list[tuple[str, str]]
+) -> web.Response | None:
+    """Serve an expired copy of ``key`` if it is inside the stale-if-error window."""
+    stale = state.cache.get_stale(key)
+    if stale is None:
+        return None
+    now = state.cache.clock()
+    logger.warning("Origin failed; serving a stale copy of %s (age %ds)", key, stale.age(now))
+    detail = format_cache_status(hit=True, fwd="stale", ttl=0)
+    return _answer(state, stale, client_headers, "HIT", detail, stale.age(now))
 
 
 async def _fetch_shared(

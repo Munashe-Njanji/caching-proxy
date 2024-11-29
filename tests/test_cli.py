@@ -57,6 +57,12 @@ def test_redirect_following_can_be_turned_off(captured_run: list[ProxyConfig]) -
     assert captured_run[0].follow_redirects is False
 
 
+def test_stale_if_error_flag(captured_run: list[ProxyConfig]) -> None:
+    cli.main(["--origin", "https://dummyjson.com", "--stale-if-error", "600"])
+
+    assert captured_run[0].stale_if_error == 600
+
+
 def test_environment_variables_supply_defaults(
     monkeypatch: pytest.MonkeyPatch, captured_run: list[ProxyConfig]
 ) -> None:
