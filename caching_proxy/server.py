@@ -107,6 +107,7 @@ def create_app(config: ProxyConfig, *, cache: ResponseCache | None = None) -> we
     prefix = config.admin_prefix
     app.router.add_get(f"{prefix}/health", handle_health)
     app.router.add_get(f"{prefix}/stats", handle_stats)
+    app.router.add_get(f"{prefix}/cache", handle_list)
     app.router.add_delete(f"{prefix}/cache", handle_purge)
     app.router.add_route("*", "/{tail:.*}", handle_proxy)
     return app
@@ -441,11 +442,24 @@ async def handle_stats(request: web.Request) -> web.Response:
     )
 
 
+async def handle_list(request: web.Request) -> web.Response:
+    """List what is cached, most recently used first."""
+    state = request.app[STATE]
+    entries = state.cache.describe()
+    return web.json_response({"count": len(entries), "entries": entries})
+
+
 async def handle_purge(request: web.Request) -> web.Response:
-    """Drop one entry (``?key=/path``) or the whole cache, and persist the change."""
+    """Drop one entry (``?key=``), every entry under a path (``?prefix=``) or everything."""
     state = request.app[STATE]
     key = request.query.get("key")
-    removed = int(state.cache.delete(key)) if key is not None else state.cache.clear()
+    prefix = request.query.get("prefix")
+    if key is not None:
+        removed = int(state.cache.delete(key))
+    elif prefix is not None:
+        removed = state.cache.delete_prefix(prefix)
+    else:
+        removed = state.cache.clear()
     await _flush(state)
     logger.info("Purged %d cached responses", removed)
     return web.json_response({"removed": removed})

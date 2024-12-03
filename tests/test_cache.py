@@ -105,6 +105,42 @@ def test_delete_and_clear(cache: ResponseCache) -> None:
     assert len(cache) == 0
 
 
+def test_delete_prefix(cache: ResponseCache) -> None:
+    put(cache, "/products?page=1")
+    put(cache, "/products/1")
+    put(cache, "/users")
+
+    assert cache.delete_prefix("/products") == 2
+    assert list(cache.keys()) == ["/users"]
+    assert cache.delete_prefix("/nothing") == 0
+
+
+def test_describe_lists_entries_most_recent_first(cache: ResponseCache, clock: FakeClock) -> None:
+    put(cache, "/a", b"12345", ttl=100)
+    clock.advance(10)
+    put(cache, "/b", ttl=5)
+    clock.advance(6)
+
+    assert cache.describe() == [
+        {
+            "key": "/b",
+            "status": 200,
+            "size_bytes": 2,
+            "age_seconds": 6,
+            "ttl_seconds": 0,
+            "stale": True,
+        },
+        {
+            "key": "/a",
+            "status": 200,
+            "size_bytes": 5,
+            "age_seconds": 16,
+            "ttl_seconds": 84,
+            "stale": False,
+        },
+    ]
+
+
 def test_prune_expired(cache: ResponseCache, clock: FakeClock) -> None:
     put(cache, "/a", ttl=1)
     put(cache, "/b", ttl=100)

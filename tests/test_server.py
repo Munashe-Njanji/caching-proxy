@@ -570,6 +570,25 @@ async def test_purge_one_key_or_everything(proxy: TestClient, origin: Origin) ->
     assert await everything.json() == {"removed": 2}
 
 
+async def test_list_and_purge_by_prefix(proxy: TestClient) -> None:
+    for path in ("/products?page=1", "/products?page=2", "/image"):
+        await proxy.get(path)
+
+    listing = await (await proxy.get("/__proxy/cache")).json()
+    assert listing["count"] == 3
+    assert [entry["key"] for entry in listing["entries"]] == [
+        "/image",
+        "/products?page=2",
+        "/products?page=1",
+    ]
+    assert listing["entries"][0]["size_bytes"] == len(BINARY)
+
+    purged = await proxy.delete("/__proxy/cache", params={"prefix": "/products"})
+    assert await purged.json() == {"removed": 2}
+    remaining = await (await proxy.get("/__proxy/cache")).json()
+    assert [entry["key"] for entry in remaining["entries"]] == ["/image"]
+
+
 async def test_admin_prefix_is_configurable(make_proxy: ProxyFactory) -> None:
     proxy = await make_proxy(admin_prefix="/_admin")
 

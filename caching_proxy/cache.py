@@ -181,6 +181,30 @@ class ResponseCache:
         self._touch()
         return True
 
+    def delete_prefix(self, prefix: str) -> int:
+        """Remove every key that starts with ``prefix`` and return how many there were."""
+        doomed = [key for key in self._entries if key.startswith(prefix)]
+        for key in doomed:
+            del self._entries[key]
+        if doomed:
+            self._touch()
+        return len(doomed)
+
+    def describe(self) -> list[dict[str, Any]]:
+        """Summarise every entry, most recently used first, for the admin endpoint."""
+        now = self.clock()
+        return [
+            {
+                "key": key,
+                "status": entry.status,
+                "size_bytes": len(entry.body),
+                "age_seconds": entry.age(now),
+                "ttl_seconds": entry.ttl_remaining(now),
+                "stale": not entry.is_fresh(now),
+            }
+            for key, entry in reversed(self._entries.items())
+        ]
+
     def clear(self) -> int:
         """Remove every entry and return how many there were."""
         count = len(self._entries)
