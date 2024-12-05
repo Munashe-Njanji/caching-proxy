@@ -570,6 +570,20 @@ async def test_purge_one_key_or_everything(proxy: TestClient, origin: Origin) ->
     assert await everything.json() == {"removed": 2}
 
 
+async def test_metrics_endpoint_speaks_prometheus(proxy: TestClient) -> None:
+    await proxy.get("/products")
+    await proxy.get("/products")
+
+    response = await proxy.get("/__proxy/metrics")
+    text = await response.text()
+
+    assert response.status == 200
+    assert response.headers["Content-Type"].startswith("text/plain")
+    assert "caching_proxy_cache_hits_total 1" in text
+    assert "caching_proxy_cache_misses_total 1" in text
+    assert "caching_proxy_cache_entries 1" in text
+
+
 async def test_list_and_purge_by_prefix(proxy: TestClient) -> None:
     for path in ("/products?page=1", "/products?page=2", "/image"):
         await proxy.get(path)

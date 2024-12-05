@@ -9,12 +9,13 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from typing import Any
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from multidict import CIMultiDict
 from yarl import URL
 
-from caching_proxy import __version__
+from caching_proxy import __version__, metrics
 from caching_proxy.cache import CachedResponse, ResponseCache
 from caching_proxy.config import ProxyConfig
 from caching_proxy.headers import (
@@ -107,6 +108,7 @@ def create_app(config: ProxyConfig, *, cache: ResponseCache | None = None) -> we
     prefix = config.admin_prefix
     app.router.add_get(f"{prefix}/health", handle_health)
     app.router.add_get(f"{prefix}/stats", handle_stats)
+    app.router.add_get(f"{prefix}/metrics", handle_metrics)
     app.router.add_get(f"{prefix}/cache", handle_list)
     app.router.add_delete(f"{prefix}/cache", handle_purge)
     app.router.add_route("*", "/{tail:.*}", handle_proxy)
@@ -413,33 +415,40 @@ async def handle_health(request: web.Request) -> web.Response:
     return web.json_response({"status": "ok", "version": __version__})
 
 
+def _collect_stats(state: ProxyState) -> dict[str, Any]:
+    return {
+        "version": __version__,
+        "origin": state.config.origin,
+        "uptime_seconds": round(time.time() - state.started_at, 1),
+        "cache": {
+            "entries": len(state.cache),
+            "max_entries": state.cache.max_entries,
+            "default_ttl": state.cache.default_ttl,
+            **state.cache.stats.as_dict(),
+        },
+        "requests": {
+            "coalesced": state.coalesced,
+            "bypassed": state.bypassed,
+            "not_modified": state.not_modified,
+            "upstream_errors": state.upstream_errors,
+            "in_flight": len(state.inflight),
+        },
+        "persistence": {
+            "file": str(state.store.path) if state.store else None,
+            "unsaved_changes": state.cache.dirty,
+        },
+    }
+
+
 async def handle_stats(request: web.Request) -> web.Response:
-    """Cache and traffic counters, for debugging and dashboards."""
-    state = request.app[STATE]
-    return web.json_response(
-        {
-            "version": __version__,
-            "origin": state.config.origin,
-            "uptime_seconds": round(time.time() - state.started_at, 1),
-            "cache": {
-                "entries": len(state.cache),
-                "max_entries": state.cache.max_entries,
-                "default_ttl": state.cache.default_ttl,
-                **state.cache.stats.as_dict(),
-            },
-            "requests": {
-                "coalesced": state.coalesced,
-                "bypassed": state.bypassed,
-                "not_modified": state.not_modified,
-                "upstream_errors": state.upstream_errors,
-                "in_flight": len(state.inflight),
-            },
-            "persistence": {
-                "file": str(state.store.path) if state.store else None,
-                "unsaved_changes": state.cache.dirty,
-            },
-        }
-    )
+    """Cache and traffic counters as JSON, for debugging and dashboards."""
+    return web.json_response(_collect_stats(request.app[STATE]))
+
+
+async def handle_metrics(request: web.Request) -> web.Response:
+    """The same counters in Prometheus text format, for scraping."""
+    text = metrics.render(_collect_stats(request.app[STATE]))
+    return web.Response(body=text.encode("utf-8"), headers={"Content-Type": metrics.CONTENT_TYPE})
 
 
 async def handle_list(request: web.Request) -> web.Response:
