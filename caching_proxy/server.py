@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 
 VIA = f"1.1 caching-proxy/{__version__}"
 
+#: One line per request: client, request line, status, bytes, cache result and
+#: time taken, e.g. ``127.0.0.1 "GET /products HTTP/1.1" 200 4821 HIT 0.0007s``.
+ACCESS_LOG_FORMAT = '%a "%r" %s %b %{X-Cache}o %Tfs'
+
 #: Request headers the proxy rewrites itself rather than copying from the client.
 _FORWARDING_HEADERS = frozenset({"via", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"})
 
@@ -131,6 +135,7 @@ def run(config: ProxyConfig) -> None:
         host=config.host,
         port=config.port,
         print=lambda message: logger.info(message.strip("=\n ")),
+        access_log_format=ACCESS_LOG_FORMAT,
     )
 
 
