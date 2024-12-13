@@ -6,6 +6,32 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-20
+
+New features that extend the proxy without changing what the roadmap.sh brief asks for: the
+command line, forwarding and the `X-Cache` header behave as before.
+
+### Added
+
+- `Cache-Status` header (RFC 9211) explaining each response: remaining freshness of a hit, whether
+  a miss was stored or shared, and why a request skipped the cache.
+- `304 Not Modified` for conditional requests (`If-None-Match`, `If-Modified-Since`) on hits and
+  misses.
+- `--stale-if-error SECONDS`: serve an expired copy when the origin times out, can't be reached or
+  answers `5xx`. Off by default.
+- `GET /__proxy/cache` lists cached entries; `DELETE /__proxy/cache?prefix=` purges a subtree.
+- `GET /__proxy/metrics` in Prometheus text format.
+- The access log shows the `X-Cache` result and time taken for each request.
+- `--no-follow-redirects` to pass origin redirects back unchanged.
+- A test suite that checks each roadmap.sh requirement.
+
+### Fixed
+
+- Origin redirects are followed again, so an `http://` origin that redirects to `https://` (as in
+  the brief's `--origin http://dummyjson.com` example) is proxied and cached instead of sending
+  the client away.
+- `--clear-cache` now also empties a proxy that is already running, not just the cache file.
+
 ## [1.0.0] - 2026-12-19
 
 A rewrite of the original script into a tested, installable package. The original
