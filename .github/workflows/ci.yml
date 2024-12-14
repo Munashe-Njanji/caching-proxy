@@ -80,7 +80,12 @@ jobs:
           curl -sSf -D - -o /dev/null http://127.0.0.1:3000/README.md | tee second.txt
           grep -qi '^x-cache: MISS' first.txt
           grep -qi '^x-cache: HIT' second.txt
+          grep -qi '^cache-status: caching-proxy; hit' second.txt
           caching-proxy-client http://127.0.0.1:3000 /README.md /LICENSE
+          caching-proxy --clear-cache --port 3000 | tee cleared.txt
+          grep -q 'from the proxy on port 3000' cleared.txt
+          curl -sSf -D - -o /dev/null http://127.0.0.1:3000/README.md | grep -qi '^x-cache: MISS'
+          curl -sSf http://127.0.0.1:3000/__proxy/metrics | grep -q '^caching_proxy_cache_hits_total'
 
   docker:
     name: Docker image
