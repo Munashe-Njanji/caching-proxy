@@ -147,7 +147,12 @@ def make_proxy(
             **overrides,
         }
         config = ProxyConfig(**settings)
-        cache = ResponseCache(max_entries=config.max_entries, default_ttl=config.ttl, clock=clock)
+        cache = ResponseCache(
+            max_entries=config.max_entries,
+            default_ttl=config.ttl,
+            stale_window=config.stale_if_error,
+            clock=clock,
+        )
         client: TestClient = await aiohttp_client(create_app(config, cache=cache))
         return client
 
@@ -223,6 +228,7 @@ async def test_uncacheable_responses_are_not_stored(
     proxy: TestClient, origin: Origin, path: str
 ) -> None:
     await proxy.get(path)
+    proxy.session.cookie_jar.clear()  # behave like a second client, not one that stored the cookie
     second = await proxy.get(path)
 
     assert second.headers["X-Cache"] == "MISS"
