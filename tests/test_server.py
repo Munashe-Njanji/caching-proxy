@@ -381,6 +381,27 @@ async def test_request_headers_are_cleaned_and_annotated(proxy: TestClient, orig
     assert "caching-proxy" in response.headers["Via"]
 
 
+async def test_origin_cookies_are_not_shared_between_clients(
+    make_proxy: ProxyFactory, origin: Origin
+) -> None:
+    # A host name rather than an IP: aiohttp's default cookie jar ignores
+    # cookies from IP addresses, which would hide the leak this guards against.
+    proxy = await make_proxy(origin=origin.url.replace("127.0.0.1", "localhost"))
+    first = await proxy.get("/cookie")
+    assert "session=abc" in first.headers["Set-Cookie"]  # client A gets its cookie
+
+    proxy.session.cookie_jar.clear()  # client B has never been sent a cookie
+    seen = await (await proxy.get("/headers")).json()
+
+    assert "Cookie" not in seen
+
+
+async def test_client_cookies_are_still_forwarded(proxy: TestClient) -> None:
+    seen = await (await proxy.get("/headers", headers={"Cookie": "theme=dark"})).json()
+
+    assert seen["Cookie"] == "theme=dark"
+
+
 async def test_redirects_are_followed_and_cached_by_default(
     proxy: TestClient, origin: Origin
 ) -> None:

@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
 from multidict import CIMultiDict
 from yarl import URL
 
@@ -150,7 +150,14 @@ async def _lifespan(app: web.Application) -> AsyncIterator[None]:
         loaded = state.cache.restore(entries)
         logger.info("Loaded %d cached responses from %s", loaded, state.store.path)
 
-    state.session = ClientSession(timeout=ClientTimeout(total=state.config.upstream_timeout))
+    # One session is shared by every client, so it must not keep cookies: a
+    # default cookie jar would store one client's Set-Cookie and send it on
+    # another client's request. Cookies still pass through in both directions
+    # as ordinary headers; each client keeps its own.
+    state.session = ClientSession(
+        timeout=ClientTimeout(total=state.config.upstream_timeout),
+        cookie_jar=DummyCookieJar(),
+    )
     flusher = asyncio.create_task(_flush_periodically(state))
     try:
         yield
