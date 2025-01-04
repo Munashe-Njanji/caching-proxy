@@ -10,6 +10,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
 from multidict import CIMultiDict
@@ -40,6 +41,10 @@ ACCESS_LOG_FORMAT = '%a "%r" %s %b %{X-Cache}o %Tfs'
 
 #: Request headers the proxy rewrites itself rather than copying from the client.
 _FORWARDING_HEADERS = frozenset({"via", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"})
+
+#: Methods that cannot change state on the origin (RFC 9110, 9.2.1). A successful
+#: response to any other method invalidates what the cache holds for its target.
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 
 #: Headers a 304 Not Modified response repeats from the full response (RFC 9110, 15.4.5).
 _NOT_MODIFIED_HEADERS = frozenset(
@@ -213,6 +218,8 @@ async def handle_proxy(request: web.Request) -> web.Response:
             body = await request.read()
             upstream = await _fetch(state, method, target, upstream_headers, body)
             logger.info("BYPASS %s %s -> %d", method, target, upstream.status)
+            if method not in _SAFE_METHODS and upstream.status < 400:
+                _invalidate_after_write(state, target, upstream)
             reason = "bypass" if method in {"GET", "HEAD"} else "method"
             return _respond(upstream, "BYPASS", detail=format_cache_status(fwd=reason))
 
@@ -313,6 +320,7 @@ async def _fetch_and_store(
     state: ProxyState, key: str, headers: list[tuple[str, str]]
 ) -> FetchOutcome:
     """Fetch ``key`` from the origin and cache it if the rules allow."""
+    token = state.cache.token(key)  # taken first, so a purge during the fetch wins
     upstream = await _fetch(state, "GET", key, headers, b"")
     config = state.config
     ttl = response_ttl(
@@ -324,11 +332,67 @@ async def _fetch_and_store(
     if ttl is None or len(upstream.body) > config.max_body_bytes:
         logger.info("MISS GET %s -> %d (not cacheable)", key, upstream.status)
         return FetchOutcome(upstream, stored=False)
-    state.cache.store(
-        key, status=upstream.status, headers=upstream.headers, body=upstream.body, ttl=ttl
+    stored = state.cache.store(
+        key,
+        status=upstream.status,
+        headers=upstream.headers,
+        body=upstream.body,
+        ttl=ttl,
+        token=token,
     )
+    if stored is None:
+        logger.info(
+            "MISS GET %s -> %d (invalidated during the fetch, not cached)", key, upstream.status
+        )
+        return FetchOutcome(upstream, stored=False)
     logger.info("MISS GET %s -> %d (cached for %ds)", key, upstream.status, ttl)
     return FetchOutcome(upstream, stored=True)
+
+
+def _invalidate(state: ProxyState, key: str) -> bool:
+    """Drop ``key`` from the cache and detach any fetch for it that is in flight.
+
+    The detached fetch still answers the clients already waiting on it, but
+    it may not store its result, and new requests start a fresh fetch.
+    """
+    state.inflight.pop(key, None)
+    return state.cache.delete(key)
+
+
+def _same_origin_key(origin: str, target: str, reference: str) -> str | None:
+    """Turn a ``Location`` or ``Content-Location`` value into a cache key, if it is ours.
+
+    Only URLs under the configured origin count; anything else belongs to
+    another server and is not this cache's to invalidate.
+    """
+    base = urlsplit(origin)
+    resolved = urlsplit(urljoin(origin + target, reference.strip()))
+    if (resolved.scheme, resolved.netloc) != (base.scheme, base.netloc):
+        return None
+    base_path = base.path.rstrip("/")
+    path = resolved.path or "/"
+    if base_path:
+        if path != base_path and not path.startswith(base_path + "/"):
+            return None
+        path = path[len(base_path) :] or "/"
+    return path + (f"?{resolved.query}" if resolved.query else "")
+
+
+def _invalidate_after_write(state: ProxyState, target: str, upstream: UpstreamResponse) -> None:
+    """Apply RFC 9111 section 4.4: a successful unsafe request invalidates its target.
+
+    The ``Location`` and ``Content-Location`` of the response are invalidated
+    too when they point at the same origin.
+    """
+    keys = {target}
+    for name, value in upstream.headers:
+        if name.lower() in {"location", "content-location"}:
+            key = _same_origin_key(state.config.origin, target, value)
+            if key is not None:
+                keys.add(key)
+    for key in sorted(keys):
+        if _invalidate(state, key):
+            logger.info("Invalidated %s after a successful write", key)
 
 
 async def _fetch(
@@ -476,11 +540,14 @@ async def handle_purge(request: web.Request) -> web.Response:
     key = request.query.get("key")
     prefix = request.query.get("prefix")
     if key is not None:
-        removed = int(state.cache.delete(key))
+        removed = int(_invalidate(state, key))
     elif prefix is not None:
         removed = state.cache.delete_prefix(prefix)
+        for inflight_key in [k for k in state.inflight if k.startswith(prefix)]:
+            del state.inflight[inflight_key]
     else:
         removed = state.cache.clear()
+        state.inflight.clear()
     await _flush(state)
     logger.info("Purged %d cached responses", removed)
     return web.json_response({"removed": removed})

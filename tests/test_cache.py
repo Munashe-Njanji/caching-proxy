@@ -47,6 +47,8 @@ def test_miss_then_hit(cache: ResponseCache) -> None:
         "evictions": 0,
         "expirations": 0,
         "stale_hits": 0,
+        "invalidations": 0,
+        "discarded_stores": 0,
         "hit_ratio": 0.5,
     }
 
@@ -103,6 +105,47 @@ def test_delete_and_clear(cache: ResponseCache) -> None:
     assert cache.delete("/a") is False
     assert cache.clear() == 1
     assert len(cache) == 0
+
+
+def test_store_is_refused_after_the_key_is_invalidated(cache: ResponseCache) -> None:
+    token = cache.token("/a")  # a fetch for /a starts
+    cache.delete("/a")  # ...and /a is purged or updated before it finishes
+
+    assert cache.store("/a", status=200, headers=(), body=b"old", token=token) is None
+    assert "/a" not in cache
+    assert cache.stats.discarded_stores == 1
+
+    fresh = cache.token("/a")
+    assert cache.store("/a", status=200, headers=(), body=b"new", token=fresh) is not None
+
+
+@pytest.mark.parametrize("purge", ["clear", "prefix"])
+def test_clear_and_prefix_purges_cancel_in_flight_stores(cache: ResponseCache, purge: str) -> None:
+    token = cache.token("/products/1")
+    if purge == "clear":
+        cache.clear()
+    else:
+        cache.delete_prefix("/products")
+
+    assert cache.store("/products/1", status=200, headers=(), body=b"", token=token) is None
+
+
+def test_other_keys_are_unaffected_by_an_invalidation(cache: ResponseCache) -> None:
+    token = cache.token("/b")
+    cache.delete("/a")
+
+    assert cache.store("/b", status=200, headers=(), body=b"", token=token) is not None
+
+
+def test_generation_table_is_bounded(cache: ResponseCache) -> None:
+    import caching_proxy.cache as module
+
+    token = cache.token("/kept")
+    for index in range(module._MAX_TRACKED_GENERATIONS + 1):
+        cache.delete(f"/k{index}")
+
+    assert len(cache._generations) <= module._MAX_TRACKED_GENERATIONS
+    assert cache.store("/kept", status=200, headers=(), body=b"", token=token) is None
 
 
 def test_delete_prefix(cache: ResponseCache) -> None:

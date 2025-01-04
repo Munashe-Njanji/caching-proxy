@@ -65,6 +65,11 @@ class Origin:
         self.app.router.add_get("/etag", self.etag)
         self.app.router.add_get("/raw/{tail:.*}", self.raw)
         self.app.router.add_post("/echo", self.echo)
+        self.item_version = 1
+        self.app.router.add_get("/items/{id}", self.get_item)
+        self.app.router.add_put("/items/{id}", self.put_item)
+        self.app.router.add_delete("/items/{id}", self.delete_item)
+        self.app.router.add_post("/items", self.create_item)
 
     @property
     def url(self) -> str:
@@ -115,6 +120,26 @@ class Origin:
 
     async def raw(self, request: web.Request) -> web.Response:
         return web.json_response({"raw_path": request.raw_path})
+
+    async def get_item(self, request: web.Request) -> web.Response:
+        await asyncio.sleep(self.delay)
+        return web.json_response({"id": request.match_info["id"], "version": self.item_version})
+
+    async def put_item(self, request: web.Request) -> web.Response:
+        if request.match_info["id"] == "locked":
+            return web.json_response({"error": "locked"}, status=409)
+        self.item_version += 1
+        return web.json_response({"version": self.item_version})
+
+    async def delete_item(self, request: web.Request) -> web.Response:
+        return web.Response(status=204)
+
+    async def create_item(self, request: web.Request) -> web.Response:
+        return web.json_response(
+            {"id": "43"},
+            status=201,
+            headers={"Location": "/items/43", "Content-Location": "http://elsewhere.test/items/1"},
+        )
 
     async def echo(self, request: web.Request) -> web.Response:
         return web.json_response({"method": request.method, "body": await request.text()})
@@ -429,6 +454,86 @@ async def test_encoded_paths_are_forwarded_unchanged(proxy: TestClient) -> None:
     response = await proxy.get("/raw/a%2Fb%20c")
 
     assert (await response.json())["raw_path"] == "/raw/a%2Fb%20c"
+
+
+# Invalidation ----------------------------------------------------------------
+
+
+async def test_successful_writes_invalidate_the_cached_target(
+    proxy: TestClient, origin: Origin
+) -> None:
+    assert (await (await proxy.get("/items/42")).json())["version"] == 1
+    assert (await proxy.get("/items/42")).headers["X-Cache"] == "HIT"
+
+    updated = await proxy.put("/items/42", json={"name": "new"})
+    after = await proxy.get("/items/42")
+
+    assert updated.status == 200
+    assert after.headers["X-Cache"] == "MISS"
+    assert (await after.json())["version"] == 2
+
+
+@pytest.mark.parametrize("method", ["DELETE", "PATCH", "POST"])
+async def test_every_unsafe_method_invalidates(
+    proxy: TestClient, origin: Origin, method: str
+) -> None:
+    # The origin accepts DELETE but answers 405 to PATCH and POST on this path,
+    # so this checks both the success and the failure branch.
+    await proxy.get("/items/42")
+    response = await proxy.request(method, "/items/42")
+
+    expected = "MISS" if response.status < 400 else "HIT"
+    assert (await proxy.get("/items/42")).headers["X-Cache"] == expected
+
+
+async def test_failed_writes_do_not_invalidate(proxy: TestClient) -> None:
+    await proxy.get("/items/locked")
+
+    rejected = await proxy.put("/items/locked")
+
+    assert rejected.status == 409
+    assert (await proxy.get("/items/locked")).headers["X-Cache"] == "HIT"
+
+
+async def test_location_of_a_created_resource_is_invalidated(proxy: TestClient) -> None:
+    await proxy.get("/items/43")
+
+    created = await proxy.post("/items")
+
+    assert created.status == 201
+    assert (await proxy.get("/items/43")).headers["X-Cache"] == "MISS"
+
+
+async def test_purge_during_an_in_flight_fetch_wins(proxy: TestClient, origin: Origin) -> None:
+    origin.delay = 0.3
+    slow = asyncio.ensure_future(proxy.get("/items/7"))
+    await asyncio.sleep(0.1)  # the fetch is now in flight
+
+    await proxy.delete("/__proxy/cache", params={"key": "/items/7"})
+    first = await slow
+    origin.delay = 0.0
+    second = await proxy.get("/items/7")
+
+    assert first.status == 200
+    assert second.headers["X-Cache"] == "MISS"  # the pre-purge response was not stored
+    stats = await (await proxy.get("/__proxy/stats")).json()
+    assert stats["cache"]["discarded_stores"] == 1
+
+
+async def test_write_during_an_in_flight_fetch_is_not_undone(
+    proxy: TestClient, origin: Origin
+) -> None:
+    origin.delay = 0.3
+    slow = asyncio.ensure_future(proxy.get("/items/42"))
+    await asyncio.sleep(0.1)
+
+    await proxy.put("/items/42")
+    await slow
+    origin.delay = 0.0
+
+    after = await proxy.get("/items/42")
+    assert after.headers["X-Cache"] == "MISS"
+    assert (await after.json())["version"] == 2
 
 
 # Concurrency -----------------------------------------------------------------
