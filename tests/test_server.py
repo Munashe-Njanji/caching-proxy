@@ -63,6 +63,8 @@ class Origin:
         self.app.router.add_get("/headers", self.headers)
         self.app.router.add_get("/redirect", self.redirect)
         self.app.router.add_get("/etag", self.etag)
+        self.flip_mode = "ok"
+        self.app.router.add_get("/flip", self.flip)
         self.app.router.add_get("/raw/{tail:.*}", self.raw)
         self.app.router.add_post("/echo", self.echo)
         self.item_version = 1
@@ -114,6 +116,15 @@ class Origin:
             {"version": 1},
             headers={"ETag": '"v1"', "Last-Modified": "Wed, 21 Oct 2026 07:28:00 GMT"},
         )
+
+    async def flip(self, request: web.Request) -> web.Response:
+        if self.flip_mode == "gone":
+            return web.json_response({"error": "gone"}, status=404)
+        if self.flip_mode == "no-store":
+            return web.json_response({"v": 2}, headers={"Cache-Control": "no-store"})
+        if self.flip_mode == "down":
+            return web.json_response({"error": "down"}, status=503)
+        return web.json_response({"v": 1})
 
     async def redirect(self, request: web.Request) -> web.Response:
         raise web.HTTPFound("/products")
@@ -502,6 +513,30 @@ async def test_location_of_a_created_resource_is_invalidated(proxy: TestClient) 
 
     assert created.status == 201
     assert (await proxy.get("/items/43")).headers["X-Cache"] == "MISS"
+
+
+@pytest.mark.parametrize("mode", ["gone", "no-store"])
+async def test_a_refresh_that_cannot_be_cached_drops_the_old_entry(
+    proxy: TestClient, origin: Origin, mode: str
+) -> None:
+    await proxy.get("/flip")
+    origin.flip_mode = mode
+
+    refreshed = await proxy.get("/flip", headers={"Cache-Control": "no-cache"})
+    after = await proxy.get("/flip")
+
+    assert refreshed.headers["X-Cache"] == "MISS"
+    assert after.headers["X-Cache"] == "MISS"  # not the old 200 served as a HIT
+    assert (await after.json()).get("v") != 1
+
+
+async def test_a_failed_refresh_keeps_the_old_entry(proxy: TestClient, origin: Origin) -> None:
+    await proxy.get("/flip")
+    origin.flip_mode = "down"
+
+    await proxy.get("/flip", headers={"Cache-Control": "no-cache"})
+
+    assert (await proxy.get("/flip")).headers["X-Cache"] == "HIT"
 
 
 async def test_purge_during_an_in_flight_fetch_wins(proxy: TestClient, origin: Origin) -> None:

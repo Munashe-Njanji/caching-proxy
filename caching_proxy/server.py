@@ -331,6 +331,14 @@ async def _fetch_and_store(
     )
     if ttl is None or len(upstream.body) > config.max_body_bytes:
         logger.info("MISS GET %s -> %d (not cacheable)", key, upstream.status)
+        if upstream.status < 500 and key in state.cache:
+            # The origin has answered with something newer than what is
+            # stored (a 404, a no-store response, a larger body...). Keeping
+            # the old entry would let the next client read it as fresh. A 5xx
+            # is treated as a failure, not a new representation, so the old
+            # entry stays available for stale-if-error.
+            _invalidate(state, key)
+            logger.info("Dropped the stored copy of %s, which the origin has replaced", key)
         return FetchOutcome(upstream, stored=False)
     stored = state.cache.store(
         key,
