@@ -111,6 +111,11 @@ def test_response_ttl_can_ignore_origin_directives() -> None:
         ("GET", [("Cookie", "session=1")], False),
         ("GET", [("Cache-Control", "no-store")], False),
         ("GET", [("Cache-Control", "max-age=0")], True),
+        ("GET", [("Range", "bytes=0-99")], False),
+        ("GET", [("If-Range", '"v1"')], False),
+        ("GET", [("If-Match", '"v1"')], False),
+        ("GET", [("If-Unmodified-Since", "Wed, 21 Oct 2026 07:28:00 GMT")], False),
+        ("GET", [("If-None-Match", '"v1"')], True),
     ],
 )
 def test_request_allows_cache(method: str, headers: list[tuple[str, str]], expected: bool) -> None:

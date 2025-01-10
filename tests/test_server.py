@@ -67,6 +67,7 @@ class Origin:
         self.app.router.add_get("/flip", self.flip)
         self.app.router.add_get("/raw/{tail:.*}", self.raw)
         self.app.router.add_post("/echo", self.echo)
+        self.app.router.add_get("/echo", self.echo)
         self.item_version = 1
         self.app.router.add_get("/items/{id}", self.get_item)
         self.app.router.add_put("/items/{id}", self.put_item)
@@ -395,6 +396,34 @@ async def test_authenticated_requests_bypass_the_cache(proxy: TestClient, origin
 
     assert private.headers["X-Cache"] == "BYPASS"
     assert public.headers["X-Cache"] == "MISS"
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        ("Range", "bytes=0-9"),
+        ("If-Range", '"v1"'),
+        ("If-Match", '"v1"'),
+        ("If-Unmodified-Since", "Wed, 21 Oct 2026 07:28:00 GMT"),
+    ],
+)
+async def test_unsupported_preconditions_bypass_a_warm_cache(
+    proxy: TestClient, origin: Origin, header: tuple[str, str]
+) -> None:
+    await proxy.get("/products")
+
+    response = await proxy.get("/products", headers=dict([header]))
+
+    assert response.headers["X-Cache"] == "BYPASS"
+    assert origin.calls["/products"] == 2
+
+
+async def test_get_with_a_body_is_forwarded_not_cached(proxy: TestClient, origin: Origin) -> None:
+    for _ in range(2):
+        response = await proxy.request("GET", "/echo", data=b"search terms")
+        assert response.headers["X-Cache"] == "BYPASS"
+        assert await response.json() == {"method": "GET", "body": "search terms"}
+    assert origin.calls["/echo"] == 2
 
 
 async def test_request_headers_are_cleaned_and_annotated(proxy: TestClient, origin: Origin) -> None:

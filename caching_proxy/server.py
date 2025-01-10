@@ -209,7 +209,9 @@ async def handle_proxy(request: web.Request) -> web.Response:
     target = request.raw_path  # path and query string exactly as the client sent them
     client_headers = list(request.headers.items())
     upstream_headers = _upstream_headers(request)
-    cacheable = request_allows_cache(method, client_headers)
+    # A GET body has no defined meaning and is not part of the cache key, so a
+    # request that sends one is forwarded with it rather than cached without it.
+    cacheable = request_allows_cache(method, client_headers) and not request.body_exists
     wants_fresh = cacheable and request_wants_fresh(client_headers)
 
     try:

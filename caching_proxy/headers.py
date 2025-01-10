@@ -203,6 +203,11 @@ def is_not_modified(request_headers: Headers, response_headers: Headers) -> bool
     return since is not None and modified is not None and modified <= since
 
 
+#: Request headers whose semantics this cache does not implement. Requests
+#: carrying them are forwarded untouched instead of being answered from a
+#: stored full response, which would ignore what they ask for.
+UNSUPPORTED_REQUEST_HEADERS = frozenset({"range", "if-range", "if-match", "if-unmodified-since"})
+
 #: The cache's name in the ``Cache-Status`` header (RFC 9211).
 CACHE_STATUS_NAME = "caching-proxy"
 
@@ -242,11 +247,15 @@ def request_allows_cache(method: str, headers: Headers) -> bool:
 
     Only ``GET`` and ``HEAD`` are cacheable. Requests that carry credentials
     are passed straight through so one user's response is never served to
-    another, and so are requests that send ``Cache-Control: no-store``.
+    another, and so are requests that send ``Cache-Control: no-store`` or a
+    header in :data:`UNSUPPORTED_REQUEST_HEADERS` (byte ranges and the
+    ``If-Match`` family of preconditions).
     """
     if method.upper() not in {"GET", "HEAD"}:
         return False
     pairs = list(headers)
+    if any(name.lower() in UNSUPPORTED_REQUEST_HEADERS for name, _ in pairs):
+        return False
     if get_header(pairs, "authorization") is not None or get_header(pairs, "cookie") is not None:
         return False
     return not parse_cache_control(get_header(pairs, "cache-control")).no_store
