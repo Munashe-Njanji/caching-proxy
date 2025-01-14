@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import hmac
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -115,17 +116,27 @@ def create_app(config: ProxyConfig, *, cache: ResponseCache | None = None) -> we
     app.cleanup_ctx.append(_lifespan)
 
     prefix = config.admin_prefix
-    app.router.add_get(f"{prefix}/health", handle_health)
-    app.router.add_get(f"{prefix}/stats", handle_stats)
-    app.router.add_get(f"{prefix}/metrics", handle_metrics)
-    app.router.add_get(f"{prefix}/cache", handle_list)
-    app.router.add_delete(f"{prefix}/cache", handle_purge)
+    app.router.add_get(f"{prefix}/health", _admin(handle_health, public=True))
+    app.router.add_get(f"{prefix}/stats", _admin(handle_stats))
+    app.router.add_get(f"{prefix}/metrics", _admin(handle_metrics))
+    app.router.add_get(f"{prefix}/cache", _admin(handle_list))
+    app.router.add_delete(f"{prefix}/cache", _admin(handle_purge))
+    # Anything else under the admin prefix is answered here, never forwarded.
+    app.router.add_route("*", prefix, _admin(handle_admin_not_found, public=True))
+    app.router.add_route("*", prefix + "/{tail:.*}", _admin(handle_admin_not_found, public=True))
     app.router.add_route("*", "/{tail:.*}", handle_proxy)
     return app
 
 
 def run(config: ProxyConfig) -> None:
     """Serve the proxy until interrupted (Ctrl+C or SIGTERM), then shut down cleanly."""
+    if config.admin_exposed:
+        logger.warning(
+            "Admin endpoints under %s are reachable on %s without a token. "
+            "Set --admin-token (CACHING_PROXY_ADMIN_TOKEN) to protect them.",
+            config.admin_prefix,
+            config.host,
+        )
     logger.info(
         "Forwarding http://%s:%d to %s (ttl=%ss, max_entries=%d, cache_file=%s)",
         config.host,
@@ -494,6 +505,46 @@ def _error(status: int, message: str) -> web.Response:
 
 
 # Admin endpoints -------------------------------------------------------------
+
+Handler = Callable[[web.Request], Awaitable[web.Response]]
+
+
+def _authorized(request: web.Request, token: str) -> bool:
+    scheme, _, supplied = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer":
+        return False
+    return hmac.compare_digest(supplied.strip().encode(), token.encode())
+
+
+def _admin(handler: Handler, *, public: bool = False) -> Handler:
+    """Protect an admin handler with the admin token and keep its answers out of caches.
+
+    ``public`` handlers (the health check) are reachable without the token so
+    load balancers and container health checks keep working.
+    """
+
+    @functools.wraps(handler)
+    async def wrapped(request: web.Request) -> web.Response:
+        token = request.app[STATE].config.admin_token
+        if not public and token is not None and not _authorized(request, token):
+            return web.json_response(
+                {"error": "This endpoint needs the admin token as a Bearer token."},
+                status=401,
+                headers={
+                    "WWW-Authenticate": 'Bearer realm="caching-proxy"',
+                    "Cache-Control": "no-store",
+                },
+            )
+        response = await handler(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    return wrapped
+
+
+async def handle_admin_not_found(request: web.Request) -> web.Response:
+    """Unknown admin paths are answered by the proxy, never forwarded to the origin."""
+    return web.json_response({"error": "Unknown admin endpoint."}, status=404)
 
 
 async def handle_health(request: web.Request) -> web.Response:

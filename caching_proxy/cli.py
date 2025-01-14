@@ -142,6 +142,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="path prefix of the health, stats and purge endpoints",
     )
     parser.add_argument(
+        "--admin-token",
+        default=_env("ADMIN_TOKEN"),
+        help=(
+            "Bearer token required by the stats, metrics and cache endpoints "
+            "(at least 16 characters); prefer the environment variable so it "
+            "stays out of the process list"
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         type=str.upper,
         choices=LOG_LEVELS,
@@ -166,7 +175,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def purge_running_proxy(
-    host: str, port: int, admin_prefix: str, *, timeout: float = 2.0
+    host: str,
+    port: int,
+    admin_prefix: str,
+    *,
+    token: str | None = None,
+    timeout: float = 2.0,
 ) -> int | None:
     """Ask a proxy listening on ``host:port`` to empty its in-memory cache.
 
@@ -179,6 +193,8 @@ def purge_running_proxy(
         target = f"[{target}]"
     prefix = "/" + admin_prefix.strip("/")
     request = urllib.request.Request(f"http://{target}:{port}{prefix}/cache", method="DELETE")
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = json.loads(response.read().decode("utf-8"))
@@ -206,7 +222,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.clear_cache:
         # Clear a running proxy first: it saves its (now empty) cache to the
         # file, so clearing the file second leaves both empty either way.
-        from_proxy = purge_running_proxy(args.host, args.port, args.admin_prefix)
+        from_proxy = purge_running_proxy(
+            args.host, args.port, args.admin_prefix, token=args.admin_token
+        )
         if from_proxy is not None:
             print(f"Cleared {from_proxy} cached response(s) from the proxy on port {args.port}")
         if cache_file is not None:
@@ -237,6 +255,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stale_if_error=args.stale_if_error,
             flush_interval=args.flush_interval,
             admin_prefix=args.admin_prefix,
+            admin_token=args.admin_token,
         )
     except ConfigError as exc:
         parser.error(str(exc))

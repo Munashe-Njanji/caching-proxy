@@ -47,8 +47,27 @@ def test_admin_prefix_is_normalised() -> None:
         {"flush_interval": -5},
         {"stale_if_error": -1},
         {"admin_prefix": "/"},
+        {"admin_token": "too-short"},
     ],
 )
 def test_invalid_values_are_rejected(overrides: dict[str, object]) -> None:
     with pytest.raises(ConfigError):
         ProxyConfig(origin="https://example.com", **overrides)  # type: ignore[arg-type]
+
+
+def test_admin_token_is_hidden_from_repr() -> None:
+    config = ProxyConfig(origin="https://e.com", admin_token="s3cret-s3cret-s3cret")
+    assert "s3cret" not in repr(config)
+
+
+@pytest.mark.parametrize(
+    ("host", "token", "exposed"),
+    [
+        ("127.0.0.1", None, False),
+        ("0.0.0.0", None, True),
+        ("0.0.0.0", "a-long-enough-token", False),
+    ],
+)
+def test_admin_exposed(host: str, token: str | None, exposed: bool) -> None:
+    config = ProxyConfig(origin="https://e.com", host=host, admin_token=token)
+    assert config.admin_exposed is exposed

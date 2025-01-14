@@ -96,9 +96,11 @@ class FakeProxy(BaseHTTPRequestHandler):
     """Stands in for a running caching proxy's purge endpoint."""
 
     requests: ClassVar[list[str]] = []
+    auth: ClassVar[list[str | None]] = []
 
     def do_DELETE(self) -> None:
         FakeProxy.requests.append(self.path)
+        FakeProxy.auth.append(self.headers.get("Authorization"))
         body = json.dumps({"removed": 3}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -113,6 +115,7 @@ class FakeProxy(BaseHTTPRequestHandler):
 @pytest.fixture
 def running_proxy() -> Iterator[int]:
     FakeProxy.requests = []
+    FakeProxy.auth = []
     server = HTTPServer(("127.0.0.1", 0), FakeProxy)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -124,6 +127,19 @@ def running_proxy() -> Iterator[int]:
 def test_purge_running_proxy(running_proxy: int) -> None:
     assert cli.purge_running_proxy("0.0.0.0", running_proxy, "__proxy/") == 3
     assert FakeProxy.requests == ["/__proxy/cache"]
+
+
+def test_purge_sends_the_admin_token(running_proxy: int) -> None:
+    cli.purge_running_proxy("127.0.0.1", running_proxy, "/__proxy", token="t" * 20)
+    assert FakeProxy.auth == ["Bearer " + "t" * 20]
+
+
+def test_clear_cache_reads_the_token_from_the_environment(
+    running_proxy: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CACHING_PROXY_ADMIN_TOKEN", "e" * 20)
+    cli.main(["--clear-cache", "--port", str(running_proxy), "--no-persist"])
+    assert FakeProxy.auth == ["Bearer " + "e" * 20]
 
 
 def test_purge_returns_none_when_nothing_is_listening() -> None:

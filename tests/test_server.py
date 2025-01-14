@@ -799,6 +799,53 @@ async def test_list_and_purge_by_prefix(proxy: TestClient) -> None:
     assert [entry["key"] for entry in remaining["entries"]] == ["/image"]
 
 
+TOKEN = "correct-horse-battery-staple"
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/__proxy/stats"),
+        ("GET", "/__proxy/metrics"),
+        ("GET", "/__proxy/cache"),
+        ("DELETE", "/__proxy/cache"),
+    ],
+)
+async def test_admin_endpoints_require_the_token_when_set(
+    make_proxy: ProxyFactory, method: str, path: str
+) -> None:
+    proxy = await make_proxy(admin_token=TOKEN)
+
+    missing = await proxy.request(method, path)
+    wrong = await proxy.request(method, path, headers={"Authorization": "Bearer nope"})
+    right = await proxy.request(method, path, headers={"Authorization": f"Bearer {TOKEN}"})
+
+    assert missing.status == wrong.status == 401
+    assert missing.headers["WWW-Authenticate"].startswith("Bearer")
+    assert right.status == 200
+    assert right.headers["Cache-Control"] == "no-store"
+
+
+async def test_health_stays_public_with_a_token(make_proxy: ProxyFactory) -> None:
+    proxy = await make_proxy(admin_token=TOKEN)
+
+    response = await proxy.get("/__proxy/health")
+
+    assert response.status == 200
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+async def test_unknown_admin_paths_are_not_forwarded(proxy: TestClient, origin: Origin) -> None:
+    for method, path in [
+        ("GET", "/__proxy/secret"),
+        ("POST", "/__proxy/cache"),
+        ("GET", "/__proxy"),
+    ]:
+        response = await proxy.request(method, path)
+        assert response.status == 404
+    assert sum(origin.calls.values()) == 0
+
+
 async def test_admin_prefix_is_configurable(make_proxy: ProxyFactory) -> None:
     proxy = await make_proxy(admin_prefix="/_admin")
 

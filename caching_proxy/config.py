@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 DEFAULT_HOST = "127.0.0.1"
@@ -13,6 +13,8 @@ DEFAULT_CACHE_FILE = "cache_data.json"
 DEFAULT_UPSTREAM_TIMEOUT = 30.0
 DEFAULT_FLUSH_INTERVAL = 30.0
 DEFAULT_ADMIN_PREFIX = "/__proxy"
+MIN_ADMIN_TOKEN_LENGTH = 16
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
 class ConfigError(ValueError):
@@ -62,6 +64,9 @@ class ProxyConfig:
         flush_interval: Seconds between background saves of the cache file.
         admin_prefix: Path prefix of the built-in health, stats and purge
             endpoints.
+        admin_token: Bearer token required by every admin endpoint except
+            health. ``None`` leaves them open, which is only sensible when
+            the proxy listens on loopback.
     """
 
     origin: str
@@ -77,6 +82,7 @@ class ProxyConfig:
     stale_if_error: float = 0.0
     flush_interval: float = DEFAULT_FLUSH_INTERVAL
     admin_prefix: str = DEFAULT_ADMIN_PREFIX
+    admin_token: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "origin", normalise_origin(self.origin))
@@ -98,3 +104,12 @@ class ProxyConfig:
         if prefix == "/":
             raise ConfigError("admin_prefix must not be the root path")
         object.__setattr__(self, "admin_prefix", prefix)
+        if self.admin_token is not None and len(self.admin_token) < MIN_ADMIN_TOKEN_LENGTH:
+            raise ConfigError(
+                f"admin_token must be at least {MIN_ADMIN_TOKEN_LENGTH} characters long"
+            )
+
+    @property
+    def admin_exposed(self) -> bool:
+        """Whether the admin endpoints are reachable from other machines without a token."""
+        return self.admin_token is None and self.host not in LOOPBACK_HOSTS
