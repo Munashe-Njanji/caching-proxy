@@ -17,7 +17,15 @@ def test_normalise_origin_strips_trailing_slash(raw: str, expected: str) -> None
 
 @pytest.mark.parametrize(
     "raw",
-    ["dummyjson.com", "ftp://example.com", "https://", "https://x.com/?a=1", "https://x.com/#top"],
+    [
+        "dummyjson.com",
+        "ftp://example.com",
+        "https://",
+        "https://x.com/?a=1",
+        "https://x.com/#top",
+        "https://user:secret@x.com",
+        "https://token@x.com",
+    ],
 )
 def test_normalise_origin_rejects_bad_urls(raw: str) -> None:
     with pytest.raises(ConfigError):

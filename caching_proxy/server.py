@@ -14,6 +14,8 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
+from aiohttp.abc import AbstractAccessLogger
+from aiohttp.web import BaseRequest, StreamResponse
 from multidict import CIMultiDict
 from yarl import URL
 
@@ -30,15 +32,13 @@ from caching_proxy.headers import (
     request_wants_fresh,
     response_ttl,
 )
+from caching_proxy.redaction import redact_target
 from caching_proxy.storage import JsonFileStore
 
 logger = logging.getLogger(__name__)
 
 VIA = f"1.1 caching-proxy/{__version__}"
 
-#: One line per request: client, request line, status, bytes, cache result and
-#: time taken, e.g. ``127.0.0.1 "GET /products HTTP/1.1" 200 4821 HIT 0.0007s``.
-ACCESS_LOG_FORMAT = '%a "%r" %s %b %{X-Cache}o %Tfs'
 
 #: Request headers the proxy rewrites itself rather than copying from the client.
 _FORWARDING_HEADERS = frozenset({"via", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"})
@@ -151,8 +151,31 @@ def run(config: ProxyConfig) -> None:
         host=config.host,
         port=config.port,
         print=lambda message: logger.info(message.strip("=\n ")),
-        access_log_format=ACCESS_LOG_FORMAT,
+        access_log_class=RedactingAccessLogger,
     )
+
+
+class RedactingAccessLogger(AbstractAccessLogger):
+    """One line per request, with query-string values redacted.
+
+    For example ``127.0.0.1 "GET /reset?token=* HTTP/1.1" 200 4821 HIT 0.0007s``:
+    client, request line, status, bytes, cache result and time taken.
+    aiohttp's built-in ``%r`` would log the token itself.
+    """
+
+    def log(self, request: BaseRequest, response: StreamResponse, time: float) -> None:
+        self.logger.info(
+            '%s "%s %s HTTP/%d.%d" %d %s %s %.4fs',
+            request.remote or "-",
+            request.method,
+            redact_target(request.raw_path),
+            request.version.major,
+            request.version.minor,
+            response.status,
+            response.body_length,
+            response.headers.get("X-Cache", "-"),
+            time,
+        )
 
 
 # Lifecycle -------------------------------------------------------------------
@@ -230,7 +253,7 @@ async def handle_proxy(request: web.Request) -> web.Response:
             state.bypassed += 1
             body = await request.read()
             upstream = await _fetch(state, method, target, upstream_headers, body)
-            logger.info("BYPASS %s %s -> %d", method, target, upstream.status)
+            logger.info("BYPASS %s %s -> %d", method, redact_target(target), upstream.status)
             if method not in _SAFE_METHODS and upstream.status < 400:
                 _invalidate_after_write(state, target, upstream)
             reason = "bypass" if method in {"GET", "HEAD"} else "method"
@@ -240,7 +263,7 @@ async def handle_proxy(request: web.Request) -> web.Response:
             cached = state.cache.get(target)
             if cached is not None:
                 now = state.cache.clock()
-                logger.info("HIT %s %s", method, target)
+                logger.info("HIT %s %s", method, redact_target(target))
                 detail = format_cache_status(hit=True, ttl=cached.ttl_remaining(now))
                 return _answer(state, cached, client_headers, "HIT", detail, cached.age(now))
 
@@ -264,11 +287,13 @@ async def handle_proxy(request: web.Request) -> web.Response:
         return _answer(state, outcome.response, client_headers, "MISS", detail)
     except asyncio.TimeoutError:
         state.upstream_errors += 1
-        logger.warning("Origin timed out for %s %s", method, target)
+        logger.warning("Origin timed out for %s %s", method, redact_target(target))
         status, message = 504, "The origin server did not respond in time."
     except ClientError as exc:
         state.upstream_errors += 1
-        logger.warning("Origin request failed for %s %s: %s", method, target, exc)
+        logger.warning(
+            "Origin request failed for %s %s: %s", method, redact_target(target), type(exc).__name__
+        )
         status, message = 502, "The origin server could not be reached."
 
     if cacheable and not wants_fresh:
@@ -286,7 +311,9 @@ def _serve_stale(
     if stale is None:
         return None
     now = state.cache.clock()
-    logger.warning("Origin failed; serving a stale copy of %s (age %ds)", key, stale.age(now))
+    logger.warning(
+        "Origin failed; serving a stale copy of %s (age %ds)", redact_target(key), stale.age(now)
+    )
     detail = format_cache_status(hit=True, fwd="stale", ttl=0)
     return _answer(state, stale, client_headers, "HIT", detail, stale.age(now))
 
@@ -343,7 +370,7 @@ async def _fetch_and_store(
         respect_cache_control=config.respect_cache_control,
     )
     if ttl is None or len(upstream.body) > config.max_body_bytes:
-        logger.info("MISS GET %s -> %d (not cacheable)", key, upstream.status)
+        logger.info("MISS GET %s -> %d (not cacheable)", redact_target(key), upstream.status)
         if upstream.status < 500 and key in state.cache:
             # The origin has answered with something newer than what is
             # stored (a 404, a no-store response, a larger body...). Keeping
@@ -351,7 +378,9 @@ async def _fetch_and_store(
             # is treated as a failure, not a new representation, so the old
             # entry stays available for stale-if-error.
             _invalidate(state, key)
-            logger.info("Dropped the stored copy of %s, which the origin has replaced", key)
+            logger.info(
+                "Dropped the stored copy of %s, which the origin has replaced", redact_target(key)
+            )
         return FetchOutcome(upstream, stored=False)
     stored = state.cache.store(
         key,
@@ -363,10 +392,12 @@ async def _fetch_and_store(
     )
     if stored is None:
         logger.info(
-            "MISS GET %s -> %d (invalidated during the fetch, not cached)", key, upstream.status
+            "MISS GET %s -> %d (invalidated during the fetch, not cached)",
+            redact_target(key),
+            upstream.status,
         )
         return FetchOutcome(upstream, stored=False)
-    logger.info("MISS GET %s -> %d (cached for %ds)", key, upstream.status, ttl)
+    logger.info("MISS GET %s -> %d (cached for %ds)", redact_target(key), upstream.status, ttl)
     return FetchOutcome(upstream, stored=True)
 
 
@@ -413,7 +444,7 @@ def _invalidate_after_write(state: ProxyState, target: str, upstream: UpstreamRe
                 keys.add(key)
     for key in sorted(keys):
         if _invalidate(state, key):
-            logger.info("Invalidated %s after a successful write", key)
+            logger.info("Invalidated %s after a successful write", redact_target(key))
 
 
 async def _fetch(

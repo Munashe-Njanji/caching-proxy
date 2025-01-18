@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
 from collections import Counter
 from collections.abc import Awaitable, Callable
@@ -15,7 +16,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from caching_proxy.cache import ResponseCache
 from caching_proxy.config import ProxyConfig
-from caching_proxy.server import create_app
+from caching_proxy.server import RedactingAccessLogger, create_app
 
 BINARY = bytes(range(256)) * 4
 
@@ -850,3 +851,29 @@ async def test_admin_prefix_is_configurable(make_proxy: ProxyFactory) -> None:
     proxy = await make_proxy(admin_prefix="/_admin")
 
     assert (await proxy.get("/_admin/health")).status == 200
+
+
+def test_access_log_redacts_query_values(caplog: pytest.LogCaptureFixture) -> None:
+    from aiohttp.test_utils import make_mocked_request
+
+    request = make_mocked_request("GET", "/reset?token=hunter2&user=7")
+    response = web.Response(body=b"ok", headers={"X-Cache": "MISS"})
+    access_logger = RedactingAccessLogger(logging.getLogger("test.access"), "")
+
+    with caplog.at_level(logging.INFO, logger="test.access"):
+        access_logger.log(request, response, 0.0123)
+
+    assert "hunter2" not in caplog.text
+    assert '"GET /reset?token=*&user=* HTTP/1.1" 200' in caplog.text
+    assert "MISS" in caplog.text
+
+
+async def test_proxy_log_lines_redact_query_values(
+    proxy: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, logger="caching_proxy"):
+        await proxy.get("/products?api_key=hunter2")
+        await proxy.get("/products?api_key=hunter2")
+
+    assert "hunter2" not in caplog.text
+    assert "/products?api_key=*" in caplog.text

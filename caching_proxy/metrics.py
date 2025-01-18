@@ -93,11 +93,12 @@ def _format_number(value: float) -> str:
 def render(stats: Mapping[str, Any], *, namespace: str = "caching_proxy") -> str:
     """Render a stats dict, as built for ``/stats``, in Prometheus text format."""
     version = _escape_label(str(stats.get("version", "unknown")))
-    origin = _escape_label(str(stats.get("origin", "")))
+    # Only the version is a label: configuration such as the origin URL can
+    # name internal hosts and does not belong in a time-series database.
     lines = [
-        f"# HELP {namespace}_info Build and configuration information.",
+        f"# HELP {namespace}_info Build information.",
         f"# TYPE {namespace}_info gauge",
-        f'{namespace}_info{{version="{version}",origin="{origin}"}} 1',
+        f'{namespace}_info{{version="{version}"}} 1',
     ]
     for name, kind, help_text, path in _METRICS:
         value = _lookup(stats, path)

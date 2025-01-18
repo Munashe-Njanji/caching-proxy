@@ -13,7 +13,8 @@ def test_render_produces_prometheus_text() -> None:
     text = render(STATS)
 
     assert text.endswith("\n")
-    assert 'caching_proxy_info{version="1.1.0",origin="https://example.com/a\\"b"} 1' in text
+    assert 'caching_proxy_info{version="1.1.0"} 1' in text
+    assert "example.com" not in text
     assert "# TYPE caching_proxy_cache_hits_total counter" in text
     assert "caching_proxy_cache_hits_total 7" in text
     assert "caching_proxy_uptime_seconds 12.5" in text

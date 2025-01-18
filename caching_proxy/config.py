@@ -34,6 +34,10 @@ def normalise_origin(origin: str) -> str:
         raise ConfigError(f"origin must be an absolute http(s) URL, got {origin!r}")
     if parts.query or parts.fragment:
         raise ConfigError("origin must not contain a query string or fragment")
+    if parts.username is not None or parts.password is not None:
+        # Credentials in the URL would show up in stats, logs and process
+        # listings. Origins that need auth should get it from the client.
+        raise ConfigError("origin must not contain a user name or password")
     return value.rstrip("/")
 
 
