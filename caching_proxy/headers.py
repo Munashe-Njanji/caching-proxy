@@ -125,16 +125,20 @@ def response_ttl(
 ) -> float | None:
     """How long a response may be cached, or ``None`` if it must not be.
 
-    Only ``200 OK`` responses are cached. When ``respect_cache_control`` is on,
-    the origin can also opt out with ``no-store``, ``no-cache`` or ``private``,
-    shorten or lengthen the lifetime with ``s-maxage`` / ``max-age``, and
-    responses that set cookies or vary on request headers other than
-    ``Accept-Encoding`` are never shared between clients.
+    Only ``200 OK`` responses are cached, and some rules always apply because
+    they keep one user's data from reaching another: responses marked
+    ``no-store`` or ``private``, responses that set cookies, and responses
+    that vary on request headers other than ``Accept-Encoding`` are never
+    stored.
+
+    The origin's *freshness* directives (``no-cache``, ``max-age``,
+    ``s-maxage``) are honoured when ``respect_cache_control`` is on. Turning
+    it off replaces them with ``default_ttl``, which is useful against an
+    origin that marks everything uncacheable, but it never overrides the
+    safety rules above.
     """
     if status != 200:
         return None
-    if not respect_cache_control:
-        return default_ttl
 
     pairs = list(headers)
     if get_header(pairs, "set-cookie") is not None:
@@ -147,7 +151,11 @@ def response_ttl(
             return None
 
     directives = parse_cache_control(get_header(pairs, "cache-control"))
-    if directives.no_store or directives.no_cache or directives.private:
+    if directives.no_store or directives.private:
+        return None
+    if not respect_cache_control:
+        return default_ttl
+    if directives.no_cache:
         return None
     lifetime = directives.s_maxage if directives.s_maxage is not None else directives.max_age
     if lifetime is None:

@@ -56,6 +56,7 @@ class Origin:
         self.app = web.Application(middlewares=[record])
         self.app.router.add_get("/products", self.products)
         self.app.router.add_get("/no-store", self.no_store)
+        self.app.router.add_get("/no-cache", self.no_cache)
         self.app.router.add_get("/private-slow", self.private_slow)
         self.app.router.add_get("/cookie", self.cookie)
         self.app.router.add_get("/slow", self.slow)
@@ -85,6 +86,9 @@ class Origin:
 
     async def no_store(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
+
+    async def no_cache(self, request: web.Request) -> web.Response:
+        return web.json_response({"ok": True}, headers={"Cache-Control": "no-cache, max-age=0"})
 
     async def private_slow(self, request: web.Request) -> web.Response:
         await asyncio.sleep(self.delay)
@@ -273,11 +277,24 @@ async def test_uncacheable_responses_are_not_stored(
     assert origin.calls[path] == 2
 
 
-async def test_origin_directives_can_be_ignored(make_proxy: ProxyFactory, origin: Origin) -> None:
+async def test_freshness_directives_can_be_ignored(
+    make_proxy: ProxyFactory, origin: Origin
+) -> None:
     proxy = await make_proxy(respect_cache_control=False)
-    await proxy.get("/no-store")
+    await proxy.get("/no-cache")
 
-    assert (await proxy.get("/no-store")).headers["X-Cache"] == "HIT"
+    assert (await proxy.get("/no-cache")).headers["X-Cache"] == "HIT"
+
+
+@pytest.mark.parametrize("path", ["/no-store", "/cookie", "/private-slow"])
+async def test_ignoring_cache_control_still_refuses_unsafe_responses(
+    make_proxy: ProxyFactory, origin: Origin, path: str
+) -> None:
+    proxy = await make_proxy(respect_cache_control=False)
+    await proxy.get(path)
+    proxy.session.cookie_jar.clear()
+
+    assert (await proxy.get(path)).headers["X-Cache"] == "MISS"
 
 
 async def test_large_bodies_are_served_but_not_cached(

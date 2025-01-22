@@ -94,10 +94,28 @@ def test_response_ttl(status: int, headers: list[tuple[str, str]], expected: flo
     assert response_ttl(status, headers, default_ttl=300.0) == expected
 
 
-def test_response_ttl_can_ignore_origin_directives() -> None:
-    headers = [("Cache-Control", "no-store"), ("Set-Cookie", "a=1")]
+@pytest.mark.parametrize(
+    "cache_control", ["no-cache", "max-age=0", "max-age=5", "s-maxage=0, max-age=900"]
+)
+def test_ignoring_cache_control_overrides_freshness_directives(cache_control: str) -> None:
+    headers = [("Cache-Control", cache_control)]
     assert response_ttl(200, headers, default_ttl=42.0, respect_cache_control=False) == 42.0
-    assert response_ttl(500, headers, default_ttl=42.0, respect_cache_control=False) is None
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [("Cache-Control", "no-store")],
+        [("Cache-Control", "private, max-age=60")],
+        [("Set-Cookie", "session=1")],
+        [("Vary", "Authorization")],
+    ],
+)
+def test_ignoring_cache_control_never_overrides_safety_rules(
+    headers: list[tuple[str, str]],
+) -> None:
+    assert response_ttl(200, headers, default_ttl=42.0, respect_cache_control=False) is None
+    assert response_ttl(500, [], default_ttl=42.0, respect_cache_control=False) is None
 
 
 @pytest.mark.parametrize(

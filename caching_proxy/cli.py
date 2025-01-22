@@ -119,7 +119,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--ignore-cache-control",
         action="store_true",
         default=_env_flag("IGNORE_CACHE_CONTROL"),
-        help="cache every 200 response for --ttl, whatever the origin's headers say",
+        help=(
+            "use --ttl instead of the origin's freshness directives (max-age, s-maxage, "
+            "no-cache); no-store, private, Set-Cookie and Vary are still respected"
+        ),
     )
     parser.add_argument(
         "--stale-if-error",
