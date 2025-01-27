@@ -20,7 +20,7 @@ from multidict import CIMultiDict
 from yarl import URL
 
 from caching_proxy import __version__, metrics
-from caching_proxy.cache import CachedResponse, ResponseCache
+from caching_proxy.cache import CachedResponse, ResponseCache, base_key, variant_key
 from caching_proxy.config import ProxyConfig
 from caching_proxy.headers import (
     CONDITIONAL_REQUEST_HEADERS,
@@ -28,6 +28,7 @@ from caching_proxy.headers import (
     filter_response_headers,
     format_cache_status,
     is_not_modified,
+    normalise_accept_encoding,
     request_allows_cache,
     request_wants_fresh,
     response_ttl,
@@ -193,9 +194,15 @@ async def _lifespan(app: web.Application) -> AsyncIterator[None]:
     # default cookie jar would store one client's Set-Cookie and send it on
     # another client's request. Cookies still pass through in both directions
     # as ordinary headers; each client keeps its own.
+    #
+    # Bodies are relayed exactly as the origin encoded them (no automatic
+    # decompression), so the proxy never transforms a representation, which
+    # Cache-Control: no-transform forbids, and compressed responses stay
+    # compressed in memory and on disk.
     state.session = ClientSession(
         timeout=ClientTimeout(total=state.config.upstream_timeout),
         cookie_jar=DummyCookieJar(),
+        auto_decompress=False,
     )
     flusher = asyncio.create_task(_flush_periodically(state))
     try:
@@ -242,7 +249,9 @@ async def handle_proxy(request: web.Request) -> web.Response:
     method = request.method
     target = request.raw_path  # path and query string exactly as the client sent them
     client_headers = list(request.headers.items())
-    upstream_headers = _upstream_headers(request)
+    encoding = normalise_accept_encoding(request.headers.get("Accept-Encoding"))
+    key = variant_key(target, encoding)  # one entry per URL and accepted encodings
+    upstream_headers = _upstream_headers(request, encoding)
     # A GET body has no defined meaning and is not part of the cache key, so a
     # request that sends one is forwarded with it rather than cached without it.
     cacheable = request_allows_cache(method, client_headers) and not request.body_exists
@@ -260,7 +269,7 @@ async def handle_proxy(request: web.Request) -> web.Response:
             return _respond(upstream, "BYPASS", detail=format_cache_status(fwd=reason))
 
         if not wants_fresh:
-            cached = state.cache.get(target)
+            cached = state.cache.get(key)
             if cached is not None:
                 now = state.cache.clock()
                 logger.info("HIT %s %s", method, redact_target(target))
@@ -274,9 +283,9 @@ async def handle_proxy(request: web.Request) -> web.Response:
             for name, value in upstream_headers
             if name.lower() not in CONDITIONAL_REQUEST_HEADERS
         ]
-        outcome = await _fetch_shared(state, target, unconditional)
+        outcome = await _fetch_shared(state, key, unconditional)
         if outcome.response.status >= 500 and not wants_fresh:
-            stale = _serve_stale(state, target, client_headers)
+            stale = _serve_stale(state, key, client_headers)
             if stale is not None:
                 return stale
         detail = format_cache_status(
@@ -297,7 +306,7 @@ async def handle_proxy(request: web.Request) -> web.Response:
         status, message = 502, "The origin server could not be reached."
 
     if cacheable and not wants_fresh:
-        stale = _serve_stale(state, target, client_headers)
+        stale = _serve_stale(state, key, client_headers)
         if stale is not None:
             return stale
     return _error(status, message)
@@ -336,7 +345,7 @@ async def _fetch_shared(
             return FetchOutcome(shared.response, stored=True, collapsed=True)
         # The response was not shareable (for example it varies on request
         # headers), so this client needs its own copy.
-        own = await _fetch(state, "GET", key, headers, b"")
+        own = await _fetch(state, "GET", base_key(key), headers, b"")
         return FetchOutcome(own, stored=False)
 
     task = asyncio.create_task(_fetch_and_store(state, key, headers))
@@ -361,7 +370,7 @@ async def _fetch_and_store(
 ) -> FetchOutcome:
     """Fetch ``key`` from the origin and cache it if the rules allow."""
     token = state.cache.token(key)  # taken first, so a purge during the fetch wins
-    upstream = await _fetch(state, "GET", key, headers, b"")
+    upstream = await _fetch(state, "GET", base_key(key), headers, b"")
     config = state.config
     ttl = response_ttl(
         upstream.status,
@@ -407,7 +416,9 @@ def _invalidate(state: ProxyState, key: str) -> bool:
     The detached fetch still answers the clients already waiting on it, but
     it may not store its result, and new requests start a fresh fetch.
     """
-    state.inflight.pop(key, None)
+    url = base_key(key)
+    for inflight_key in [k for k in state.inflight if base_key(k) == url]:
+        del state.inflight[inflight_key]
     return state.cache.delete(key)
 
 
@@ -474,8 +485,13 @@ async def _fetch(
         )
 
 
-def _upstream_headers(request: web.Request) -> list[tuple[str, str]]:
-    """The client's headers, cleaned for forwarding, plus standard proxy headers."""
+def _upstream_headers(request: web.Request, encoding: str) -> list[tuple[str, str]]:
+    """The client's headers, cleaned for forwarding, plus standard proxy headers.
+
+    ``Accept-Encoding`` is sent in its normalised form (``identity`` when the
+    client accepts no compression), so what the origin returns always
+    matches the variant it is cached under.
+    """
     headers = [
         (name, value)
         for name, value in filter_request_headers(request.headers.items())
@@ -488,6 +504,7 @@ def _upstream_headers(request: web.Request) -> list[tuple[str, str]]:
     headers.append(("X-Forwarded-Host", request.host))
     headers.append(("X-Forwarded-Proto", request.scheme))
     headers.append(("Via", f"{prior_via}, {VIA}" if prior_via else VIA))
+    headers.append(("Accept-Encoding", encoding or "identity"))
     return headers
 
 

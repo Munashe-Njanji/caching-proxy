@@ -7,6 +7,7 @@ from caching_proxy.headers import (
     format_cache_status,
     get_header,
     is_not_modified,
+    normalise_accept_encoding,
     parse_cache_control,
     request_allows_cache,
     request_wants_fresh,
@@ -14,7 +15,7 @@ from caching_proxy.headers import (
 )
 
 
-def test_response_filter_drops_hop_by_hop_and_encoding_headers() -> None:
+def test_response_filter_drops_hop_by_hop_headers_but_keeps_the_encoding() -> None:
     headers = [
         ("Content-Type", "application/json"),
         ("Content-Encoding", "gzip"),
@@ -29,6 +30,7 @@ def test_response_filter_drops_hop_by_hop_and_encoding_headers() -> None:
 
     assert filter_response_headers(headers) == [
         ("Content-Type", "application/json"),
+        ("Content-Encoding", "gzip"),
         ("Set-Cookie", "a=1"),
         ("Set-Cookie", "b=2"),
     ]
@@ -199,3 +201,38 @@ def test_is_not_modified(request_headers: list[tuple[str, str]], expected: bool)
 def test_is_not_modified_needs_a_validator_on_the_response() -> None:
     assert is_not_modified([("If-None-Match", "*")], []) is False
     assert is_not_modified([("If-Modified-Since", LAST_MODIFIED)], []) is False
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, ""),
+        ("", ""),
+        ("identity", ""),
+        ("gzip", "gzip"),
+        ("gzip, deflate", "deflate,gzip"),
+        ("deflate;q=0.5, GZIP", "deflate,gzip"),
+        ("x-gzip", "gzip"),
+        ("gzip;q=0", ""),
+        ("*", "br,deflate,gzip,zstd"),
+        ("*;q=0", ""),
+        ("br;q=0, *", "deflate,gzip,zstd"),
+        ("gzip;q=oops", ""),
+        ("compress, gzip", "gzip"),
+    ],
+)
+def test_normalise_accept_encoding(value: str | None, expected: str) -> None:
+    assert normalise_accept_encoding(value) == expected
+
+
+def test_normalise_accept_encoding_examples() -> None:
+    import doctest
+
+    from caching_proxy import headers
+
+    assert doctest.run_docstring_examples is not None
+    finder = doctest.DocTestFinder()
+    runner = doctest.DocTestRunner()
+    for test in finder.find(headers.normalise_accept_encoding, globs=vars(headers)):
+        runner.run(test)
+    assert runner.failures == 0

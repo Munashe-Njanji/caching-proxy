@@ -29,15 +29,18 @@ HOP_BY_HOP = frozenset(
     }
 )
 
-#: Response headers dropped in addition to hop-by-hop ones. The upstream
-#: client decompresses bodies, so the original encoding and length no longer
-#: describe what is sent on; the server recomputes the length itself.
-_STRIPPED_RESPONSE = HOP_BY_HOP | {"content-encoding", "content-length"}
+#: Response headers dropped in addition to hop-by-hop ones. Bodies are relayed
+#: byte for byte, so ``Content-Encoding`` stays; the length is recomputed by the
+#: server from the body it actually sends.
+_STRIPPED_RESPONSE = HOP_BY_HOP | {"content-length"}
 
 #: Request headers dropped in addition to hop-by-hop ones. ``Host`` is set
-#: from the origin URL and ``Accept-Encoding`` is chosen by the upstream
-#: client so it only asks for encodings it can decode.
+#: from the origin URL, and ``Accept-Encoding`` is replaced by its normalised
+#: form (see :func:`normalise_accept_encoding`) so it matches the cache key.
 _STRIPPED_REQUEST = HOP_BY_HOP | {"host", "accept-encoding", "content-length"}
+
+#: Content codings the cache keeps separate variants for.
+KNOWN_CODINGS = ("br", "deflate", "gzip", "zstd")
 
 
 def _connection_tokens(headers: list[tuple[str, str]]) -> set[str]:
@@ -63,6 +66,48 @@ def filter_request_headers(headers: Headers) -> list[tuple[str, str]]:
 def filter_response_headers(headers: Headers) -> list[tuple[str, str]]:
     """Response headers that are safe to send back to the client and to cache."""
     return _filter(headers, _STRIPPED_RESPONSE)
+
+
+def normalise_accept_encoding(value: str | None) -> str:
+    """Reduce an ``Accept-Encoding`` header to a canonical list of codings.
+
+    Clients phrase the same preference many ways (``gzip, deflate``,
+    ``deflate;q=0.9, gzip``, ``*``). The cache stores one copy per distinct
+    set of acceptable codings, so normalising keeps that number small:
+    unknown codings are dropped, ``q=0`` refuses a coding, ``*`` accepts
+    every known coding not explicitly refused, and the result is sorted.
+    An empty string means only the uncompressed (identity) form is acceptable.
+
+    >>> normalise_accept_encoding("gzip, deflate, br")
+    'br,deflate,gzip'
+    >>> normalise_accept_encoding("gzip;q=0, *")
+    'br,deflate,zstd'
+    """
+    if not value:
+        return ""
+    accepted: set[str] = set()
+    refused: set[str] = set()
+    wildcard = False
+    for part in value.split(","):
+        coding, _, params = part.strip().partition(";")
+        coding = coding.strip().lower()
+        if coding == "x-gzip":
+            coding = "gzip"
+        quality = 1.0
+        for param in params.split(";"):
+            name, _, raw = param.strip().partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    quality = float(raw)
+                except ValueError:
+                    quality = 0.0
+        if coding == "*":
+            wildcard = quality > 0
+        elif coding in KNOWN_CODINGS:
+            (accepted if quality > 0 else refused).add(coding)
+    if wildcard:
+        accepted |= set(KNOWN_CODINGS) - refused
+    return ",".join(sorted(accepted - refused))
 
 
 def get_header(headers: Headers, name: str) -> str | None:

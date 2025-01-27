@@ -1,6 +1,12 @@
 import pytest
 
-from caching_proxy.cache import CachedResponse, CacheStats, ResponseCache
+from caching_proxy.cache import (
+    CachedResponse,
+    CacheStats,
+    ResponseCache,
+    base_key,
+    variant_key,
+)
 
 
 class FakeClock:
@@ -148,6 +154,27 @@ def test_generation_table_is_bounded(cache: ResponseCache) -> None:
     assert cache.store("/kept", status=200, headers=(), body=b"", token=token) is None
 
 
+def test_variant_keys() -> None:
+    assert variant_key("/p?q=1", "") == "/p?q=1"
+    assert variant_key("/p?q=1", "gzip") == "/p?q=1 ae=gzip"
+    assert base_key("/p?q=1 ae=gzip") == "/p?q=1"
+    assert base_key("/p") == "/p"
+
+
+def test_delete_removes_every_encoding_variant(cache: ResponseCache) -> None:
+    put(cache, "/p")
+    put(cache, variant_key("/p", "gzip"))
+    put(cache, "/other")
+    token = cache.token(variant_key("/p", "br"))  # a br fetch in flight
+
+    assert cache.delete(variant_key("/p", "deflate")) is True
+
+    assert list(cache.keys()) == ["/other"]
+    assert (
+        cache.store(variant_key("/p", "br"), status=200, headers=(), body=b"", token=token) is None
+    )
+
+
 def test_delete_prefix(cache: ResponseCache) -> None:
     put(cache, "/products?page=1")
     put(cache, "/products/1")
@@ -167,6 +194,8 @@ def test_describe_lists_entries_most_recent_first(cache: ResponseCache, clock: F
     assert cache.describe() == [
         {
             "key": "/b",
+            "url": "/b",
+            "encoding": "identity",
             "status": 200,
             "size_bytes": 2,
             "age_seconds": 6,
@@ -175,6 +204,8 @@ def test_describe_lists_entries_most_recent_first(cache: ResponseCache, clock: F
         },
         {
             "key": "/a",
+            "url": "/a",
+            "encoding": "identity",
             "status": 200,
             "size_bytes": 5,
             "age_seconds": 16,

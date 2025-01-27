@@ -18,6 +18,23 @@ Token = tuple[int, int]
 #: Invalidated keys whose generation is remembered before the table is reset.
 _MAX_TRACKED_GENERATIONS = 10_000
 
+#: Separates a URL from its content-coding variant in a cache key. A raw
+#: request target can never contain a space, so the two cannot be confused.
+VARIANT_SEPARATOR = " ae="
+
+
+def variant_key(target: str, encoding: str) -> str:
+    """The cache key for ``target`` as stored for clients accepting ``encoding``.
+
+    The uncompressed (identity) variant is keyed by the bare target.
+    """
+    return f"{target}{VARIANT_SEPARATOR}{encoding}" if encoding else target
+
+
+def base_key(key: str) -> str:
+    """The URL part of a cache key, shared by all of its encoding variants."""
+    return key.partition(VARIANT_SEPARATOR)[0]
+
 
 @dataclass(frozen=True)
 class CachedResponse:
@@ -199,8 +216,12 @@ class ResponseCache:
         return entry
 
     def token(self, key: str) -> Token:
-        """Capture the current state of ``key``, to hand back to :meth:`store`."""
-        return (self._epoch, self._generations.get(key, 0))
+        """Capture the current state of ``key``, to hand back to :meth:`store`.
+
+        Tokens are per URL, so invalidating a URL cancels in-flight stores of
+        every encoding variant.
+        """
+        return (self._epoch, self._generations.get(base_key(key), 0))
 
     def _bump(self, key: str) -> None:
         if len(self._generations) >= _MAX_TRACKED_GENERATIONS:
@@ -211,13 +232,18 @@ class ResponseCache:
         self._generations[key] = self._generations.get(key, 0) + 1
 
     def delete(self, key: str) -> bool:
-        """Invalidate ``key``: remove it, and refuse stores from fetches already in flight.
+        """Invalidate the URL of ``key``: remove every encoding variant of it, and
+        refuse stores from fetches already in flight.
 
-        Returns whether an entry was present.
+        Returns whether any entry was present.
         """
-        self._bump(key)
+        url = base_key(key)
+        self._bump(url)
         self.stats.invalidations += 1
-        if self._entries.pop(key, None) is None:
+        doomed = [k for k in self._entries if base_key(k) == url]
+        for k in doomed:
+            del self._entries[k]
+        if not doomed:
             return False
         self._touch()
         return True
@@ -239,6 +265,8 @@ class ResponseCache:
         return [
             {
                 "key": key,
+                "url": base_key(key),
+                "encoding": key.partition(VARIANT_SEPARATOR)[2] or "identity",
                 "status": entry.status,
                 "size_bytes": len(entry.body),
                 "age_seconds": entry.age(now),

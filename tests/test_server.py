@@ -62,6 +62,7 @@ class Origin:
         self.app.router.add_get("/slow", self.slow)
         self.app.router.add_get("/image", self.image)
         self.app.router.add_get("/compressed", self.compressed)
+        self.app.router.add_get("/no-transform", self.no_transform)
         self.app.router.add_get("/headers", self.headers)
         self.app.router.add_get("/redirect", self.redirect)
         self.app.router.add_get("/etag", self.etag)
@@ -108,6 +109,13 @@ class Origin:
 
     async def compressed(self, request: web.Request) -> web.Response:
         response = web.Response(text="hello " * 500)
+        response.enable_compression()
+        return response
+
+    async def no_transform(self, request: web.Request) -> web.Response:
+        response = web.Response(
+            text="untouched " * 200, headers={"Cache-Control": "no-transform, max-age=60"}
+        )
         response.enable_compression()
         return response
 
@@ -317,12 +325,54 @@ async def test_binary_bodies_survive_caching(proxy: TestClient) -> None:
     assert hit.headers["Content-Type"] == "image/png"
 
 
-async def test_compressed_origin_responses_are_relayed_correctly(proxy: TestClient) -> None:
+async def test_compressed_responses_are_relayed_untransformed(proxy: TestClient) -> None:
     for expected in ("MISS", "HIT"):
-        response = await proxy.get("/compressed")
+        response = await proxy.get("/compressed", headers={"Accept-Encoding": "gzip"})
         assert response.headers["X-Cache"] == expected
-        assert "Content-Encoding" not in response.headers
+        # The proxy passes the gzip bytes through; the client decodes them.
+        assert response.headers["Content-Encoding"] == "gzip"
         assert await response.text() == "hello " * 500
+
+
+async def test_each_accepted_encoding_gets_its_own_cache_entry(
+    proxy: TestClient, origin: Origin
+) -> None:
+    gzipped = await proxy.get("/compressed", headers={"Accept-Encoding": "gzip"})
+    plain = await proxy.get("/compressed", headers={"Accept-Encoding": "identity"})
+    plain_again = await proxy.get("/compressed", headers={"Accept-Encoding": "identity"})
+
+    assert gzipped.headers["Content-Encoding"] == "gzip"
+    assert "Content-Encoding" not in plain.headers
+    assert plain.headers["X-Cache"] == "MISS"
+    assert plain_again.headers["X-Cache"] == "HIT"
+    assert await plain_again.text() == "hello " * 500
+    assert origin.calls["/compressed"] == 2
+
+
+async def test_equivalent_accept_encoding_headers_share_an_entry(proxy: TestClient) -> None:
+    await proxy.get("/compressed", headers={"Accept-Encoding": "gzip, deflate"})
+    again = await proxy.get("/compressed", headers={"Accept-Encoding": "deflate;q=0.8, gzip"})
+
+    assert again.headers["X-Cache"] == "HIT"
+
+
+async def test_no_transform_responses_keep_their_encoding(proxy: TestClient) -> None:
+    response = await proxy.get("/no-transform", headers={"Accept-Encoding": "gzip"})
+
+    assert response.headers["Content-Encoding"] == "gzip"
+    assert "no-transform" in response.headers["Cache-Control"]
+    assert await response.text() == "untouched " * 200
+
+
+async def test_updating_a_url_invalidates_every_encoding_variant(proxy: TestClient) -> None:
+    await proxy.get("/items/42", headers={"Accept-Encoding": "gzip"})
+    await proxy.get("/items/42", headers={"Accept-Encoding": "identity"})
+
+    await proxy.put("/items/42")
+
+    for encoding in ("gzip", "identity"):
+        response = await proxy.get("/items/42", headers={"Accept-Encoding": encoding})
+        assert response.headers["X-Cache"] == "MISS"
 
 
 async def test_head_is_answered_from_the_get_cache(proxy: TestClient, origin: Origin) -> None:
@@ -457,7 +507,7 @@ async def test_request_headers_are_cleaned_and_annotated(proxy: TestClient, orig
 
     assert seen["X-Custom"] == "kept"
     assert "Proxy-Authorization" not in seen
-    assert seen["Accept-Encoding"] != "br"
+    assert seen["Accept-Encoding"] == "br"  # normalised, and matching the cache variant
     assert seen["Host"] == origin.url.split("://", 1)[1].rstrip("/")
     assert seen["X-Forwarded-For"] == "127.0.0.1"
     assert "caching-proxy" in seen["Via"]
@@ -804,7 +854,7 @@ async def test_list_and_purge_by_prefix(proxy: TestClient) -> None:
 
     listing = await (await proxy.get("/__proxy/cache")).json()
     assert listing["count"] == 3
-    assert [entry["key"] for entry in listing["entries"]] == [
+    assert [entry["url"] for entry in listing["entries"]] == [
         "/image",
         "/products?page=2",
         "/products?page=1",
@@ -814,7 +864,7 @@ async def test_list_and_purge_by_prefix(proxy: TestClient) -> None:
     purged = await proxy.delete("/__proxy/cache", params={"prefix": "/products"})
     assert await purged.json() == {"removed": 2}
     remaining = await (await proxy.get("/__proxy/cache")).json()
-    assert [entry["key"] for entry in remaining["entries"]] == ["/image"]
+    assert [entry["url"] for entry in remaining["entries"]] == ["/image"]
 
 
 TOKEN = "correct-horse-battery-staple"
