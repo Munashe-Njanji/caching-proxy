@@ -66,6 +66,7 @@ class Origin:
         self.app.router.add_get("/headers", self.headers)
         self.app.router.add_get("/redirect", self.redirect)
         self.app.router.add_get("/etag", self.etag)
+        self.app.router.add_get("/aged", self.aged)
         self.flip_mode = "ok"
         self.app.router.add_get("/flip", self.flip)
         self.app.router.add_get("/raw/{tail:.*}", self.raw)
@@ -130,6 +131,9 @@ class Origin:
             {"version": 1},
             headers={"ETag": '"v1"', "Last-Modified": "Wed, 21 Oct 2026 07:28:00 GMT"},
         )
+
+    async def aged(self, request: web.Request) -> web.Response:
+        return web.json_response({"ok": True}, headers={"Cache-Control": "max-age=60", "Age": "50"})
 
     async def flip(self, request: web.Request) -> web.Response:
         if self.flip_mode == "gone":
@@ -260,6 +264,19 @@ async def test_entries_expire_after_the_ttl(
     clock.advance(25)
     assert (await proxy.get("/products")).headers["X-Cache"] == "MISS"
     assert origin.calls["/products"] == 2
+
+
+async def test_upstream_age_shortens_freshness_and_is_reported(
+    proxy: TestClient, clock: FakeClock
+) -> None:
+    await proxy.get("/aged")
+
+    hit = await proxy.get("/aged")
+    assert hit.headers["Age"] == "50"
+    assert hit.headers["Cache-Status"] == "caching-proxy; hit; ttl=10"
+
+    clock.advance(11)
+    assert (await proxy.get("/aged")).headers["X-Cache"] == "MISS"
 
 
 async def test_least_recently_used_entry_is_evicted(

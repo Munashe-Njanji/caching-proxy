@@ -31,7 +31,7 @@ from caching_proxy.headers import (
     normalise_accept_encoding,
     request_allows_cache,
     request_wants_fresh,
-    response_ttl,
+    response_freshness,
 )
 from caching_proxy.redaction import redact_target
 from caching_proxy.storage import JsonFileStore
@@ -61,6 +61,8 @@ class UpstreamResponse:
     status: int
     headers: tuple[tuple[str, str], ...]
     body: bytes
+    request_time: float = 0.0
+    response_time: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -372,13 +374,15 @@ async def _fetch_and_store(
     token = state.cache.token(key)  # taken first, so a purge during the fetch wins
     upstream = await _fetch(state, "GET", base_key(key), headers, b"")
     config = state.config
-    ttl = response_ttl(
+    freshness = response_freshness(
         upstream.status,
         upstream.headers,
         default_ttl=config.ttl,
         respect_cache_control=config.respect_cache_control,
+        request_time=upstream.request_time,
+        response_time=upstream.response_time,
     )
-    if ttl is None or len(upstream.body) > config.max_body_bytes:
+    if freshness is None or len(upstream.body) > config.max_body_bytes:
         logger.info("MISS GET %s -> %d (not cacheable)", redact_target(key), upstream.status)
         if upstream.status < 500 and key in state.cache:
             # The origin has answered with something newer than what is
@@ -396,7 +400,8 @@ async def _fetch_and_store(
         status=upstream.status,
         headers=upstream.headers,
         body=upstream.body,
-        ttl=ttl,
+        ttl=freshness.lifetime,
+        age=freshness.initial_age,
         token=token,
     )
     if stored is None:
@@ -406,7 +411,12 @@ async def _fetch_and_store(
             upstream.status,
         )
         return FetchOutcome(upstream, stored=False)
-    logger.info("MISS GET %s -> %d (cached for %ds)", redact_target(key), upstream.status, ttl)
+    logger.info(
+        "MISS GET %s -> %d (cached, fresh for %ds)",
+        redact_target(key),
+        upstream.status,
+        freshness.remaining,
+    )
     return FetchOutcome(upstream, stored=True)
 
 
@@ -470,6 +480,7 @@ async def _fetch(
     if session is None:
         raise RuntimeError("the proxy is not running")
     url = URL(state.config.origin + target, encoded=True)
+    request_time = state.cache.clock()
     async with session.request(
         method,
         url,
@@ -482,6 +493,8 @@ async def _fetch(
             status=response.status,
             headers=tuple(filter_response_headers(response.headers.items())),
             body=payload,
+            request_time=request_time,
+            response_time=state.cache.clock(),
         )
 
 

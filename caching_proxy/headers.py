@@ -6,6 +6,7 @@ without a running server.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -167,6 +168,7 @@ def response_ttl(
     *,
     default_ttl: float,
     respect_cache_control: bool = True,
+    now: float | None = None,
 ) -> float | None:
     """How long a response may be cached, or ``None`` if it must not be.
 
@@ -181,6 +183,11 @@ def response_ttl(
     it off replaces them with ``default_ttl``, which is useful against an
     origin that marks everything uncacheable, but it never overrides the
     safety rules above.
+
+    Lifetime precedence follows RFC 9111 section 4.2.1: ``s-maxage``, then
+    ``max-age``, then ``Expires`` minus ``Date`` (``now`` stands in for a
+    missing ``Date``), then ``default_ttl``. An unparseable ``Expires``
+    means "already expired".
     """
     if status != 200:
         return None
@@ -202,10 +209,76 @@ def response_ttl(
         return default_ttl
     if directives.no_cache:
         return None
-    lifetime = directives.s_maxage if directives.s_maxage is not None else directives.max_age
+    seconds = directives.s_maxage if directives.s_maxage is not None else directives.max_age
+    if seconds is not None:
+        return float(seconds) if seconds > 0 else None
+
+    expires = get_header(pairs, "expires")
+    if expires is not None:
+        expires_at = _parse_http_date(expires)
+        date = _parse_http_date(get_header(pairs, "date") or "")
+        origin_now = date.timestamp() if date else (now if now is not None else time.time())
+        lifetime = expires_at.timestamp() - origin_now if expires_at else 0.0
+        return lifetime if lifetime > 0 else None
+    return default_ttl
+
+
+@dataclass(frozen=True)
+class Freshness:
+    """How long a response stays fresh and how old it already is on arrival."""
+
+    lifetime: float
+    initial_age: float
+
+    @property
+    def remaining(self) -> float:
+        return self.lifetime - self.initial_age
+
+
+def _parse_age(value: str | None) -> float:
+    if value is None:
+        return 0.0
+    try:
+        age = int(value.split(",")[0].strip())
+    except ValueError:
+        return 0.0
+    return float(age) if age >= 0 else 0.0
+
+
+def response_freshness(
+    status: int,
+    headers: Headers,
+    *,
+    default_ttl: float,
+    respect_cache_control: bool = True,
+    request_time: float,
+    response_time: float,
+) -> Freshness | None:
+    """Freshness lifetime and initial age of a response, or ``None`` if it can't be cached.
+
+    The initial age follows RFC 9111 section 4.2.3, so time a response has
+    already spent in other caches (its ``Age`` header), its age by the
+    origin's clock (``Date``) and the time the request took all count
+    against its lifetime. A response with ``max-age=60`` that arrives with
+    ``Age: 50`` is fresh for about 10 more seconds, not 60. A response that
+    is already stale on arrival is not cached.
+    """
+    pairs = list(headers)
+    lifetime = response_ttl(
+        status,
+        pairs,
+        default_ttl=default_ttl,
+        respect_cache_control=respect_cache_control,
+        now=response_time,
+    )
     if lifetime is None:
-        return default_ttl
-    return float(lifetime) if lifetime > 0 else None
+        return None
+    date = _parse_http_date(get_header(pairs, "date") or "")
+    apparent_age = max(0.0, response_time - date.timestamp()) if date else 0.0
+    response_delay = max(0.0, response_time - request_time)
+    corrected_age_value = _parse_age(get_header(pairs, "age")) + response_delay
+    freshness = Freshness(lifetime=lifetime, initial_age=max(apparent_age, corrected_age_value))
+    return freshness if freshness.remaining > 0 else None
 
 
 #: Request headers that make a GET conditional (RFC 9110, section 13).

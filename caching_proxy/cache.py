@@ -47,6 +47,8 @@ class CachedResponse:
     status: int
     headers: tuple[tuple[str, str], ...]
     body: bytes
+    #: When the response was generated, as best we can tell: the time it was
+    #: stored minus the age it already had on arrival.
     stored_at: float
     expires_at: float
 
@@ -185,6 +187,7 @@ class ResponseCache:
         headers: tuple[tuple[str, str], ...],
         body: bytes,
         ttl: float | None = None,
+        age: float = 0.0,
         token: Token | None = None,
     ) -> CachedResponse | None:
         """Store a response under ``key`` for ``ttl`` seconds and return the entry.
@@ -193,6 +196,10 @@ class ResponseCache:
         taken (see :meth:`token`), nothing is stored and ``None`` is returned.
         This stops a fetch that started before a purge or an update from
         putting the old representation back.
+
+        ``age`` is how old the response already was when it arrived (from its
+        ``Age`` and ``Date`` headers). It is subtracted from the lifetime and
+        included in the ``Age`` reported on hits.
         """
         lifetime = self.default_ttl if ttl is None else ttl
         if lifetime <= 0:
@@ -200,13 +207,13 @@ class ResponseCache:
         if token is not None and token != self.token(key):
             self.stats.discarded_stores += 1
             return None
-        now = self.clock()
+        born = self.clock() - max(0.0, age)
         entry = CachedResponse(
             status=status,
             headers=tuple(headers),
             body=body,
-            stored_at=now,
-            expires_at=now + lifetime,
+            stored_at=born,
+            expires_at=born + lifetime,
         )
         self._entries[key] = entry
         self._entries.move_to_end(key)

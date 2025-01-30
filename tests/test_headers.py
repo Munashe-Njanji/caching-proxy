@@ -11,6 +11,7 @@ from caching_proxy.headers import (
     parse_cache_control,
     request_allows_cache,
     request_wants_fresh,
+    response_freshness,
     response_ttl,
 )
 
@@ -236,3 +237,90 @@ def test_normalise_accept_encoding_examples() -> None:
     for test in finder.find(headers.normalise_accept_encoding, globs=vars(headers)):
         runner.run(test)
     assert runner.failures == 0
+
+
+DATE = "Sun, 20 Dec 2026 10:00:00 GMT"
+DATE_TS = 1797760800.0  # the same instant as a Unix timestamp
+
+
+def test_date_constant_matches() -> None:
+    from email.utils import parsedate_to_datetime
+
+    assert parsedate_to_datetime(DATE).timestamp() == DATE_TS
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ([("Date", DATE), ("Expires", "Sun, 20 Dec 2026 10:01:00 GMT")], 60.0),
+        ([("Date", DATE), ("Expires", "Sun, 20 Dec 2026 09:59:00 GMT")], None),
+        ([("Date", DATE), ("Expires", "0")], None),
+        ([("Date", DATE), ("Expires", "garbage")], None),
+        # max-age wins over Expires
+        (
+            [
+                ("Date", DATE),
+                ("Expires", "Sun, 20 Dec 2026 11:00:00 GMT"),
+                ("Cache-Control", "max-age=5"),
+            ],
+            5.0,
+        ),
+    ],
+)
+def test_expires_sets_the_lifetime(headers: list[tuple[str, str]], expected: float | None) -> None:
+    assert response_ttl(200, headers, default_ttl=300.0) == expected
+
+
+def test_expires_without_date_uses_the_receive_time() -> None:
+    headers = [("Expires", "Sun, 20 Dec 2026 10:02:00 GMT")]
+    assert response_ttl(200, headers, default_ttl=300.0, now=DATE_TS) == 120.0
+
+
+def test_upstream_age_counts_against_the_lifetime() -> None:
+    freshness = response_freshness(
+        200,
+        [("Cache-Control", "max-age=60"), ("Age", "50")],
+        default_ttl=300.0,
+        request_time=DATE_TS,
+        response_time=DATE_TS + 1,
+    )
+
+    assert freshness is not None
+    assert freshness.lifetime == 60
+    assert freshness.initial_age == 51  # 50 s upstream plus 1 s in flight
+    assert freshness.remaining == 9
+
+
+def test_apparent_age_from_date_is_used_when_larger() -> None:
+    freshness = response_freshness(
+        200,
+        [("Cache-Control", "max-age=60"), ("Date", DATE)],
+        default_ttl=300.0,
+        request_time=DATE_TS + 19,
+        response_time=DATE_TS + 20,
+    )
+
+    assert freshness is not None
+    assert freshness.initial_age == 20
+
+
+def test_a_response_already_stale_on_arrival_is_not_cached() -> None:
+    assert (
+        response_freshness(
+            200,
+            [("Cache-Control", "max-age=60"), ("Age", "90")],
+            default_ttl=300.0,
+            request_time=DATE_TS,
+            response_time=DATE_TS,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("age", ["-5", "soon", "12, 99"])
+def test_bad_or_repeated_age_headers(age: str) -> None:
+    freshness = response_freshness(
+        200, [("Age", age)], default_ttl=300.0, request_time=DATE_TS, response_time=DATE_TS
+    )
+    assert freshness is not None
+    assert freshness.initial_age == (12.0 if age.startswith("12") else 0.0)
