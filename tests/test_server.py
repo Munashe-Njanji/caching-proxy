@@ -67,6 +67,7 @@ class Origin:
         self.app.router.add_get("/redirect", self.redirect)
         self.app.router.add_get("/etag", self.etag)
         self.app.router.add_get("/aged", self.aged)
+        self.app.router.add_get("/strict", self.strict)
         self.flip_mode = "ok"
         self.app.router.add_get("/flip", self.flip)
         self.app.router.add_get("/raw/{tail:.*}", self.raw)
@@ -131,6 +132,10 @@ class Origin:
             {"version": 1},
             headers={"ETag": '"v1"', "Last-Modified": "Wed, 21 Oct 2026 07:28:00 GMT"},
         )
+
+    async def strict(self, request: web.Request) -> web.Response:
+        directive = request.query.get("cc", "max-age=10, must-revalidate")
+        return web.json_response({"ok": True}, headers={"Cache-Control": directive})
 
     async def aged(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True}, headers={"Cache-Control": "max-age=60", "Age": "50"})
@@ -767,6 +772,23 @@ async def test_stale_copy_is_served_when_the_origin_is_unreachable(
 
     assert response.status == 200
     assert response.headers["X-Cache"] == "HIT"
+
+
+@pytest.mark.parametrize(
+    "directive", ["max-age=10, must-revalidate", "max-age=10, proxy-revalidate", "s-maxage=10"]
+)
+async def test_stale_if_error_respects_revalidation_directives(
+    make_proxy: ProxyFactory, origin: Origin, clock: FakeClock, directive: str
+) -> None:
+    proxy = await make_proxy(stale_if_error=600)
+    path = f"/strict?cc={directive}"
+    await proxy.get(path)
+    clock.advance(30)
+    origin.broken = True
+
+    response = await proxy.get(path)
+
+    assert response.status == 503  # the origin's rule wins over --stale-if-error
 
 
 async def test_without_stale_if_error_failures_are_passed_on(

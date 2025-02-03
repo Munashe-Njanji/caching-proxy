@@ -27,6 +27,7 @@ def encode_entry(entry: CachedResponse) -> dict[str, Any]:
         "body": base64.b64encode(entry.body).decode("ascii"),
         "stored_at": entry.stored_at,
         "expires_at": entry.expires_at,
+        "allow_stale": entry.allow_stale,
     }
 
 
@@ -40,6 +41,7 @@ def decode_entry(data: Mapping[str, Any]) -> CachedResponse:
             body=base64.b64decode(data["body"], validate=True),
             stored_at=float(data["stored_at"]),
             expires_at=float(data["expires_at"]),
+            allow_stale=bool(data.get("allow_stale", True)),
         )
     except (KeyError, TypeError, binascii.Error) as exc:
         raise ValueError(f"malformed cache entry: {exc}") from exc

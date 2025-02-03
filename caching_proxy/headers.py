@@ -127,6 +127,9 @@ class CacheControl:
     private: bool = False
     max_age: int | None = None
     s_maxage: int | None = None
+    must_revalidate: bool = False
+    proxy_revalidate: bool = False
+    only_if_cached: bool = False
 
 
 def _parse_seconds(value: str) -> int | None:
@@ -159,6 +162,9 @@ def parse_cache_control(value: str | None) -> CacheControl:
         private="private" in flags,
         max_age=max_age,
         s_maxage=s_maxage,
+        must_revalidate="must-revalidate" in flags,
+        proxy_revalidate="proxy-revalidate" in flags,
+        only_if_cached="only-if-cached" in flags,
     )
 
 
@@ -279,6 +285,20 @@ def response_freshness(
     corrected_age_value = _parse_age(get_header(pairs, "age")) + response_delay
     freshness = Freshness(lifetime=lifetime, initial_age=max(apparent_age, corrected_age_value))
     return freshness if freshness.remaining > 0 else None
+
+
+def stale_allowed(headers: Headers) -> bool:
+    """Whether a shared cache may ever serve this response once it is stale.
+
+    ``must-revalidate`` and ``proxy-revalidate`` forbid it, and so does
+    ``s-maxage``, which implies ``proxy-revalidate`` for shared caches
+    (RFC 9111, section 5.2.2.10). When this is false, ``--stale-if-error``
+    does not apply to the response.
+    """
+    directives = parse_cache_control(get_header(list(headers), "cache-control"))
+    return not (
+        directives.must_revalidate or directives.proxy_revalidate or directives.s_maxage is not None
+    )
 
 
 #: Request headers that make a GET conditional (RFC 9110, section 13).

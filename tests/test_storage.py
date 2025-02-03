@@ -20,6 +20,15 @@ def test_entry_round_trip_preserves_binary_and_repeated_headers() -> None:
     assert decode_entry(encode_entry(ENTRY)) == ENTRY
 
 
+def test_allow_stale_round_trips_and_defaults_to_true() -> None:
+    strict = CachedResponse(200, (), b"", stored_at=1, expires_at=2, allow_stale=False)
+    assert decode_entry(encode_entry(strict)).allow_stale is False
+
+    legacy = encode_entry(ENTRY)
+    del legacy["allow_stale"]
+    assert decode_entry(legacy).allow_stale is True
+
+
 @pytest.mark.parametrize(
     "data",
     [

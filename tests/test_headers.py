@@ -13,6 +13,7 @@ from caching_proxy.headers import (
     request_wants_fresh,
     response_freshness,
     response_ttl,
+    stale_allowed,
 )
 
 
@@ -324,3 +325,24 @@ def test_bad_or_repeated_age_headers(age: str) -> None:
     )
     assert freshness is not None
     assert freshness.initial_age == (12.0 if age.startswith("12") else 0.0)
+
+
+@pytest.mark.parametrize(
+    ("cache_control", "allowed"),
+    [
+        (None, True),
+        ("max-age=60", True),
+        ("max-age=60, must-revalidate", False),
+        ("max-age=60, proxy-revalidate", False),
+        ("s-maxage=60", False),
+    ],
+)
+def test_stale_allowed(cache_control: str | None, allowed: bool) -> None:
+    headers = [("Cache-Control", cache_control)] if cache_control else []
+    assert stale_allowed(headers) is allowed
+
+
+def test_request_directives_are_parsed() -> None:
+    directives = parse_cache_control("only-if-cached, max-age=0")
+    assert directives.only_if_cached is True
+    assert directives.max_age == 0

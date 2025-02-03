@@ -51,6 +51,9 @@ class CachedResponse:
     #: stored minus the age it already had on arrival.
     stored_at: float
     expires_at: float
+    #: False when the origin forbade serving the response stale
+    #: (``must-revalidate``, ``proxy-revalidate`` or ``s-maxage``).
+    allow_stale: bool = True
 
     def is_fresh(self, now: float) -> bool:
         return now < self.expires_at
@@ -172,7 +175,7 @@ class ResponseCache:
     def get_stale(self, key: str) -> CachedResponse | None:
         """Return a stale response still inside the stale window, for use when the origin fails."""
         entry = self._entries.get(key)
-        if entry is None or entry.is_fresh(self.clock()):
+        if entry is None or entry.is_fresh(self.clock()) or not entry.allow_stale:
             return None
         if not self._retained(entry, self.clock()):
             return None
@@ -189,6 +192,7 @@ class ResponseCache:
         ttl: float | None = None,
         age: float = 0.0,
         token: Token | None = None,
+        allow_stale: bool = True,
     ) -> CachedResponse | None:
         """Store a response under ``key`` for ``ttl`` seconds and return the entry.
 
@@ -214,6 +218,7 @@ class ResponseCache:
             body=body,
             stored_at=born,
             expires_at=born + lifetime,
+            allow_stale=allow_stale,
         )
         self._entries[key] = entry
         self._entries.move_to_end(key)

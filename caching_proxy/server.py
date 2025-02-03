@@ -32,6 +32,7 @@ from caching_proxy.headers import (
     request_allows_cache,
     request_wants_fresh,
     response_freshness,
+    stale_allowed,
 )
 from caching_proxy.redaction import redact_target
 from caching_proxy.storage import JsonFileStore
@@ -403,6 +404,7 @@ async def _fetch_and_store(
         ttl=freshness.lifetime,
         age=freshness.initial_age,
         token=token,
+        allow_stale=stale_allowed(upstream.headers),
     )
     if stored is None:
         logger.info(

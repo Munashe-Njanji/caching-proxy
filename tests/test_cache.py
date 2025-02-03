@@ -294,6 +294,14 @@ def test_stale_entries_are_kept_for_the_stale_window(clock: FakeClock) -> None:
     assert "/a" not in cache
 
 
+def test_responses_that_forbid_staleness_are_never_served_stale(clock: FakeClock) -> None:
+    cache = ResponseCache(default_ttl=10, stale_window=30, clock=clock)
+    cache.store("/strict", status=200, headers=(), body=b"", allow_stale=False)
+    clock.advance(15)
+
+    assert cache.get_stale("/strict") is None
+
+
 def test_prune_respects_the_stale_window(clock: FakeClock) -> None:
     cache = ResponseCache(default_ttl=10, stale_window=30, clock=clock)
     put(cache, "/a")
