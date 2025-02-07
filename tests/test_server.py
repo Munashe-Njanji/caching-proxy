@@ -40,6 +40,7 @@ class Origin:
         self.methods: list[str] = []
         self.delay = 0.0
         self.conditional_headers_seen = False
+        self.etag_version = 1
         self.broken = False
         self.server: TestServer | None = None
 
@@ -128,9 +129,12 @@ class Origin:
         self.conditional_headers_seen = any(
             name in request.headers for name in ("If-None-Match", "If-Modified-Since")
         )
+        tag = f'"v{self.etag_version}"'
+        if request.headers.get("If-None-Match") == tag:
+            return web.Response(status=304, headers={"ETag": tag, "Cache-Control": "max-age=120"})
         return web.json_response(
-            {"version": 1},
-            headers={"ETag": '"v1"', "Last-Modified": "Wed, 21 Oct 2026 07:28:00 GMT"},
+            {"version": self.etag_version},
+            headers={"ETag": tag, "Last-Modified": "Wed, 21 Oct 2026 07:28:00 GMT"},
         )
 
     async def strict(self, request: web.Request) -> web.Response:
@@ -453,6 +457,55 @@ async def test_conditional_get_on_a_hit_returns_304(proxy: TestClient) -> None:
     assert stale_tag.status == 200
     assert await stale_tag.json() == {"version": 1}
     assert by_date.status == 304
+
+
+async def test_expired_entries_are_revalidated_with_the_origin(
+    proxy: TestClient, origin: Origin, clock: FakeClock
+) -> None:
+    await proxy.get("/etag")
+    clock.advance(301)  # past the default 300 s TTL
+
+    revalidated = await proxy.get("/etag")
+    after = await proxy.get("/etag")
+
+    assert origin.conditional_headers_seen is True
+    assert revalidated.status == 200
+    assert await revalidated.json() == {"version": 1}
+    assert revalidated.headers["X-Cache"] == "HIT"
+    assert revalidated.headers["Cache-Status"] == (
+        "caching-proxy; hit; fwd=stale; fwd-status=304; ttl=120; stored"
+    )
+    assert revalidated.headers["Cache-Control"] == "max-age=120"  # updated by the 304
+    assert after.headers["Cache-Status"] == "caching-proxy; hit; ttl=120"
+    assert origin.calls["/etag"] == 2
+    stats = await (await proxy.get("/__proxy/stats")).json()
+    assert stats["requests"]["revalidated_unchanged"] == 1
+
+
+async def test_a_changed_resource_replaces_the_entry_on_revalidation(
+    proxy: TestClient, origin: Origin, clock: FakeClock
+) -> None:
+    await proxy.get("/etag")
+    clock.advance(301)
+    origin.etag_version = 2
+
+    response = await proxy.get("/etag")
+
+    assert response.headers["X-Cache"] == "MISS"
+    assert await response.json() == {"version": 2}
+    assert (await proxy.get("/etag")).headers["X-Cache"] == "HIT"
+
+
+async def test_client_no_cache_revalidates_instead_of_refetching(
+    proxy: TestClient, origin: Origin
+) -> None:
+    await proxy.get("/etag")
+
+    response = await proxy.get("/etag", headers={"Cache-Control": "no-cache"})
+
+    assert response.headers["X-Cache"] == "HIT"
+    assert "fwd=request; fwd-status=304" in response.headers["Cache-Status"]
+    assert await response.json() == {"version": 1}
 
 
 async def test_conditional_get_on_a_miss_still_fills_the_cache(

@@ -58,6 +58,16 @@ class CachedResponse:
     def is_fresh(self, now: float) -> bool:
         return now < self.expires_at
 
+    @property
+    def validators(self) -> dict[str, str]:
+        """``ETag`` and ``Last-Modified`` values, for revalidating with the origin."""
+        found: dict[str, str] = {}
+        for name, value in self.headers:
+            lowered = name.lower()
+            if lowered in {"etag", "last-modified"} and lowered not in found:
+                found[lowered] = value
+        return found
+
     def age(self, now: float) -> int:
         """Whole seconds since the response was stored, for the ``Age`` header."""
         return max(0, int(now - self.stored_at))
@@ -115,13 +125,17 @@ class ResponseCache:
             move time forward without sleeping.
         stale_window: Seconds a response is kept after it goes stale, so it
             can still be served by :meth:`get_stale` if the origin fails.
-            ``0`` drops responses as soon as they expire.
+        revalidate_window: Seconds an expired response that has an ``ETag``
+            or ``Last-Modified`` is kept, so the next request can revalidate
+            it with the origin instead of downloading it again. Least recently
+            used eviction still applies.
     """
 
     max_entries: int = 1024
     default_ttl: float = 300.0
     clock: Clock = time.time
     stale_window: float = 0.0
+    revalidate_window: float = 86_400.0
     stats: CacheStats = field(default_factory=CacheStats)
     _entries: OrderedDict[str, CachedResponse] = field(default_factory=OrderedDict, repr=False)
     _version: int = field(default=0, repr=False)
@@ -147,8 +161,16 @@ class ResponseCache:
         return iter(list(self._entries))
 
     def _retained(self, entry: CachedResponse, now: float) -> bool:
-        """Whether ``entry`` is fresh, or stale but still inside the stale window."""
-        return now < entry.expires_at + self.stale_window
+        """Whether ``entry`` is still worth keeping: fresh, inside the stale
+        window, or revalidatable and inside the revalidation window."""
+        window = self.stale_window
+        if entry.validators:
+            window = max(window, self.revalidate_window)
+        return now < entry.expires_at + window
+
+    def peek(self, key: str) -> CachedResponse | None:
+        """Return what is stored under ``key``, fresh or not, without touching stats or order."""
+        return self._entries.get(key)
 
     def get(self, key: str) -> CachedResponse | None:
         """Return the fresh response stored under ``key`` and mark it as recently used.
@@ -175,9 +197,10 @@ class ResponseCache:
     def get_stale(self, key: str) -> CachedResponse | None:
         """Return a stale response still inside the stale window, for use when the origin fails."""
         entry = self._entries.get(key)
-        if entry is None or entry.is_fresh(self.clock()) or not entry.allow_stale:
+        now = self.clock()
+        if entry is None or entry.is_fresh(now) or not entry.allow_stale:
             return None
-        if not self._retained(entry, self.clock()):
+        if now >= entry.expires_at + self.stale_window:
             return None
         self.stats.stale_hits += 1
         return entry

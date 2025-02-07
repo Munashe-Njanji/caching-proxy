@@ -7,6 +7,7 @@ from caching_proxy.headers import (
     format_cache_status,
     get_header,
     is_not_modified,
+    merge_not_modified,
     normalise_accept_encoding,
     parse_cache_control,
     request_allows_cache,
@@ -169,6 +170,11 @@ def test_request_wants_fresh(headers: list[tuple[str, str]], expected: bool) -> 
         ),
         ({"fwd": "method"}, "caching-proxy; fwd=method"),
         ({"hit": True, "fwd": "stale", "ttl": 0}, "caching-proxy; hit; fwd=stale; ttl=0"),
+        (
+            {"hit": True, "fwd": "stale", "fwd_status": 304, "ttl": 60, "stored": True},
+            "caching-proxy; hit; fwd=stale; fwd-status=304; ttl=60; stored",
+        ),
+        ({"detail": "only-if-cached"}, "caching-proxy; detail=only-if-cached"),
     ],
 )
 def test_format_cache_status(kwargs: dict[str, object], expected: str) -> None:
@@ -346,3 +352,29 @@ def test_request_directives_are_parsed() -> None:
     directives = parse_cache_control("only-if-cached, max-age=0")
     assert directives.only_if_cached is True
     assert directives.max_age == 0
+
+
+def test_merge_not_modified_updates_metadata_but_not_the_body_description() -> None:
+    stored = [
+        ("Content-Type", "application/json"),
+        ("Content-Encoding", "gzip"),
+        ("ETag", '"v1"'),
+        ("Cache-Control", "max-age=60"),
+        ("X-Thing", "a"),
+        ("X-Thing", "b"),
+    ]
+    update = [
+        ("Cache-Control", "max-age=600"),
+        ("Content-Type", "text/plain"),
+        ("X-Thing", "c"),
+        ("Date", "Sun, 20 Dec 2026 10:00:00 GMT"),
+    ]
+
+    assert merge_not_modified(stored, update) == [
+        ("Content-Type", "application/json"),
+        ("Content-Encoding", "gzip"),
+        ("ETag", '"v1"'),
+        ("Cache-Control", "max-age=600"),
+        ("X-Thing", "c"),
+        ("Date", "Sun, 20 Dec 2026 10:00:00 GMT"),
+    ]

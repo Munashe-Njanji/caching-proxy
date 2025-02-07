@@ -287,6 +287,25 @@ def response_freshness(
     return freshness if freshness.remaining > 0 else None
 
 
+#: Headers a 304 response may not change on the stored response, because they
+#: describe the stored body itself.
+_NOT_UPDATED_BY_304 = frozenset(
+    {"content-encoding", "content-length", "content-range", "content-type", "transfer-encoding"}
+)
+
+
+def merge_not_modified(stored: Headers, update: Headers) -> list[tuple[str, str]]:
+    """Update a stored response's headers from a ``304 Not Modified`` (RFC 9111, 4.3.4).
+
+    Every header the 304 carries replaces all stored values of that header,
+    except the ones that describe the body, which the 304 did not resend.
+    """
+    replacements = [(n, v) for n, v in update if n.lower() not in _NOT_UPDATED_BY_304]
+    replaced = {name.lower() for name, _ in replacements}
+    kept = [(n, v) for n, v in stored if n.lower() not in replaced]
+    return kept + replacements
+
+
 def stale_allowed(headers: Headers) -> bool:
     """Whether a shared cache may ever serve this response once it is stale.
 
@@ -365,6 +384,8 @@ def format_cache_status(
     ttl: int | None = None,
     stored: bool = False,
     collapsed: bool = False,
+    fwd_status: int | None = None,
+    detail: str | None = None,
 ) -> str:
     """Build a ``Cache-Status`` header value as defined by RFC 9211.
 
@@ -372,19 +393,25 @@ def format_cache_status(
     say *why*: ``fwd`` names the reason the request went to the origin
     (``miss``, ``request``, ``method``, ``bypass``, ``stale``), ``ttl`` is
     the remaining freshness of a hit, ``stored`` says the response was
-    cached, and ``collapsed`` says it was shared with another request.
+    cached, ``collapsed`` says it was shared with another request,
+    ``fwd_status`` is the status the origin answered with (304 after a
+    revalidation), and ``detail`` is a free-form token.
     """
     parts = [CACHE_STATUS_NAME]
     if hit:
         parts.append("hit")
     if fwd:
         parts.append(f"fwd={fwd}")
+    if fwd_status is not None:
+        parts.append(f"fwd-status={fwd_status}")
     if ttl is not None:
         parts.append(f"ttl={ttl}")
     if stored:
         parts.append("stored")
     if collapsed:
         parts.append("collapsed")
+    if detail:
+        parts.append(f"detail={detail}")
     return "; ".join(parts)
 
 

@@ -20,7 +20,13 @@ from multidict import CIMultiDict
 from yarl import URL
 
 from caching_proxy import __version__, metrics
-from caching_proxy.cache import CachedResponse, ResponseCache, base_key, variant_key
+from caching_proxy.cache import (
+    CachedResponse,
+    ResponseCache,
+    Token,
+    base_key,
+    variant_key,
+)
 from caching_proxy.config import ProxyConfig
 from caching_proxy.headers import (
     CONDITIONAL_REQUEST_HEADERS,
@@ -28,6 +34,7 @@ from caching_proxy.headers import (
     filter_response_headers,
     format_cache_status,
     is_not_modified,
+    merge_not_modified,
     normalise_accept_encoding,
     request_allows_cache,
     request_wants_fresh,
@@ -73,6 +80,8 @@ class FetchOutcome:
     response: UpstreamResponse
     stored: bool
     collapsed: bool = False
+    #: The origin confirmed the stored body with 304, so it was not downloaded again.
+    revalidated: bool = False
 
 
 @dataclass
@@ -88,6 +97,8 @@ class ProxyState:
     coalesced: int = 0
     bypassed: int = 0
     not_modified: int = 0
+    revalidations: int = 0
+    revalidated_unchanged: int = 0
     upstream_errors: int = 0
 
 
@@ -291,6 +302,20 @@ async def handle_proxy(request: web.Request) -> web.Response:
             stale = _serve_stale(state, key, client_headers)
             if stale is not None:
                 return stale
+        if outcome.revalidated:
+            # The body came from the cache; the origin only confirmed it.
+            refreshed = state.cache.peek(key)
+            now = state.cache.clock()
+            detail = format_cache_status(
+                hit=True,
+                fwd="request" if wants_fresh else "stale",
+                fwd_status=304,
+                ttl=refreshed.ttl_remaining(now) if refreshed else None,
+                stored=outcome.stored,
+                collapsed=outcome.collapsed,
+            )
+            age = refreshed.age(now) if refreshed else None
+            return _answer(state, outcome.response, client_headers, "HIT", detail, age)
         detail = format_cache_status(
             fwd="request" if wants_fresh else "miss",
             stored=outcome.stored,
@@ -345,7 +370,9 @@ async def _fetch_shared(
         state.coalesced += 1
         shared = await asyncio.shield(task)
         if shared.stored:
-            return FetchOutcome(shared.response, stored=True, collapsed=True)
+            return FetchOutcome(
+                shared.response, stored=True, collapsed=True, revalidated=shared.revalidated
+            )
         # The response was not shareable (for example it varies on request
         # headers), so this client needs its own copy.
         own = await _fetch(state, "GET", base_key(key), headers, b"")
@@ -373,7 +400,19 @@ async def _fetch_and_store(
 ) -> FetchOutcome:
     """Fetch ``key`` from the origin and cache it if the rules allow."""
     token = state.cache.token(key)  # taken first, so a purge during the fetch wins
-    upstream = await _fetch(state, "GET", base_key(key), headers, b"")
+    previous = state.cache.peek(key)
+    validators = previous.validators if previous is not None and previous.status == 200 else {}
+    request_headers = list(headers)
+    if "etag" in validators:
+        request_headers.append(("If-None-Match", validators["etag"]))
+    if "last-modified" in validators:
+        request_headers.append(("If-Modified-Since", validators["last-modified"]))
+    if validators:
+        state.revalidations += 1
+
+    upstream = await _fetch(state, "GET", base_key(key), request_headers, b"")
+    if upstream.status == 304 and previous is not None and validators:
+        return _apply_not_modified(state, key, previous, upstream, token)
     config = state.config
     freshness = response_freshness(
         upstream.status,
@@ -420,6 +459,59 @@ async def _fetch_and_store(
         freshness.remaining,
     )
     return FetchOutcome(upstream, stored=True)
+
+
+def _apply_not_modified(
+    state: ProxyState,
+    key: str,
+    previous: CachedResponse,
+    upstream: UpstreamResponse,
+    token: Token,
+) -> FetchOutcome:
+    """The origin answered our revalidation with 304: reuse the stored body.
+
+    The stored headers are updated from the 304 (new Cache-Control, Date,
+    ETag...), freshness is recalculated from them, and the entry is stored
+    again, so the body is not downloaded a second time.
+    """
+    state.revalidated_unchanged += 1
+    config = state.config
+    headers = tuple(merge_not_modified(previous.headers, upstream.headers))
+    response = UpstreamResponse(
+        status=200,
+        headers=headers,
+        body=previous.body,
+        request_time=upstream.request_time,
+        response_time=upstream.response_time,
+    )
+    freshness = response_freshness(
+        200,
+        headers,
+        default_ttl=config.ttl,
+        respect_cache_control=config.respect_cache_control,
+        request_time=upstream.request_time,
+        response_time=upstream.response_time,
+    )
+    if freshness is None:
+        # Still valid, but the origin now says it may not be cached.
+        _invalidate(state, key)
+        return FetchOutcome(response, stored=False, revalidated=True)
+    stored = state.cache.store(
+        key,
+        status=200,
+        headers=headers,
+        body=previous.body,
+        ttl=freshness.lifetime,
+        age=freshness.initial_age,
+        token=token,
+        allow_stale=stale_allowed(headers),
+    )
+    logger.info(
+        "REVALIDATED GET %s -> 304 (stored body reused, fresh for %ds)",
+        redact_target(key),
+        freshness.remaining,
+    )
+    return FetchOutcome(response, stored=stored is not None, revalidated=True)
 
 
 def _invalidate(state: ProxyState, key: str) -> bool:
@@ -630,6 +722,8 @@ def _collect_stats(state: ProxyState) -> dict[str, Any]:
             "coalesced": state.coalesced,
             "bypassed": state.bypassed,
             "not_modified": state.not_modified,
+            "revalidations": state.revalidations,
+            "revalidated_unchanged": state.revalidated_unchanged,
             "upstream_errors": state.upstream_errors,
             "in_flight": len(state.inflight),
         },

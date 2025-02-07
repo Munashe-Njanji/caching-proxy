@@ -302,6 +302,25 @@ def test_responses_that_forbid_staleness_are_never_served_stale(clock: FakeClock
     assert cache.get_stale("/strict") is None
 
 
+def test_expired_entries_with_validators_are_kept_for_revalidation(clock: FakeClock) -> None:
+    cache = ResponseCache(default_ttl=10, stale_window=0, revalidate_window=100, clock=clock)
+    cache.store("/tagged", status=200, headers=(("ETag", '"v1"'),), body=b"x")
+    cache.store("/plain", status=200, headers=(), body=b"x")
+    clock.advance(50)
+
+    assert cache.get("/tagged") is None  # stale: never a normal hit
+    assert cache.get("/plain") is None
+    kept = cache.peek("/tagged")
+    assert kept is not None
+    assert kept.validators == {"etag": '"v1"'}
+    assert cache.peek("/plain") is None
+    assert cache.get_stale("/tagged") is None  # revalidation is not stale-if-error
+
+    clock.advance(100)
+    assert cache.prune_expired() == 1
+    assert cache.peek("/tagged") is None
+
+
 def test_prune_respects_the_stale_window(clock: FakeClock) -> None:
     cache = ResponseCache(default_ttl=10, stale_window=30, clock=clock)
     put(cache, "/a")

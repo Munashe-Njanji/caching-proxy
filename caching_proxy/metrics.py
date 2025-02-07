@@ -57,6 +57,18 @@ _METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         ("requests", "not_modified"),
     ),
     (
+        "revalidations_total",
+        "counter",
+        "Expired entries revalidated with the origin.",
+        ("requests", "revalidations"),
+    ),
+    (
+        "revalidated_unchanged_total",
+        "counter",
+        "Revalidations the origin answered with 304.",
+        ("requests", "revalidated_unchanged"),
+    ),
+    (
         "upstream_errors_total",
         "counter",
         "Origin requests that failed or timed out.",
