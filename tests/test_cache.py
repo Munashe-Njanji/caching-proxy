@@ -59,6 +59,15 @@ def test_miss_then_hit(cache: ResponseCache) -> None:
     }
 
 
+def test_client_max_age_turns_old_hits_into_misses(cache: ResponseCache, clock: FakeClock) -> None:
+    put(cache, "/a")
+    clock.advance(20)
+
+    assert cache.get("/a", max_age=30) is not None
+    assert cache.get("/a", max_age=10) is None
+    assert "/a" in cache  # still stored for other clients
+
+
 def test_entries_expire_after_their_ttl(cache: ResponseCache, clock: FakeClock) -> None:
     put(cache, "/short", ttl=5)
     put(cache, "/default")

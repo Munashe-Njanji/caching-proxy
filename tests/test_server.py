@@ -522,6 +522,33 @@ async def test_conditional_get_on_a_miss_still_fills_the_cache(
     assert await second.json() == {"version": 1}
 
 
+async def test_client_max_age_rejects_entries_that_are_too_old(
+    proxy: TestClient, origin: Origin, clock: FakeClock
+) -> None:
+    await proxy.get("/products")
+    clock.advance(30)
+
+    young_enough = await proxy.get("/products", headers={"Cache-Control": "max-age=60"})
+    too_old = await proxy.get("/products", headers={"Cache-Control": "max-age=10"})
+
+    assert young_enough.headers["X-Cache"] == "HIT"
+    assert too_old.headers["X-Cache"] == "MISS"
+    assert too_old.headers["Cache-Status"].startswith("caching-proxy; fwd=request")
+    assert origin.calls["/products"] == 2
+
+
+async def test_only_if_cached(proxy: TestClient, origin: Origin) -> None:
+    missing = await proxy.get("/products", headers={"Cache-Control": "only-if-cached"})
+    await proxy.get("/products")
+    present = await proxy.get("/products", headers={"Cache-Control": "only-if-cached"})
+
+    assert missing.status == 504
+    assert missing.headers["Cache-Status"] == "caching-proxy; detail=only-if-cached"
+    assert present.status == 200
+    assert present.headers["X-Cache"] == "HIT"
+    assert origin.calls["/products"] == 1
+
+
 # Pass-through behaviour ------------------------------------------------------
 
 

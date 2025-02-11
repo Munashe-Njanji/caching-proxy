@@ -33,9 +33,11 @@ from caching_proxy.headers import (
     filter_request_headers,
     filter_response_headers,
     format_cache_status,
+    get_header,
     is_not_modified,
     merge_not_modified,
     normalise_accept_encoding,
+    parse_cache_control,
     request_allows_cache,
     request_wants_fresh,
     response_freshness,
@@ -282,13 +284,27 @@ async def handle_proxy(request: web.Request) -> web.Response:
             reason = "bypass" if method in {"GET", "HEAD"} else "method"
             return _respond(upstream, "BYPASS", detail=format_cache_status(fwd=reason))
 
+        directives = parse_cache_control(get_header(client_headers, "cache-control"))
         if not wants_fresh:
-            cached = state.cache.get(key)
+            stored = state.cache.peek(key)
+            cached = state.cache.get(key, max_age=directives.max_age)
             if cached is not None:
                 now = state.cache.clock()
                 logger.info("HIT %s %s", method, redact_target(target))
                 detail = format_cache_status(hit=True, ttl=cached.ttl_remaining(now))
                 return _answer(state, cached, client_headers, "HIT", detail, cached.age(now))
+            # A fresh entry the client found too old (max-age) is a refresh it asked for.
+            now = state.cache.clock()
+            wants_fresh = stored is not None and stored.is_fresh(now)
+
+        if directives.only_if_cached:
+            # RFC 9111 5.2.1.7: answer from the cache or with 504, never forward.
+            return _error(
+                504,
+                "Only a cached response was acceptable and none is available.",
+                cache_status="MISS",
+                detail=format_cache_status(detail="only-if-cached"),
+            )
 
         # The client's own validators are evaluated here, not by the origin,
         # so the shared fetch always brings back a full, cacheable response.
@@ -655,8 +671,19 @@ def _answer(
     return _respond(source, cache_status, detail=detail, age=age)
 
 
-def _error(status: int, message: str) -> web.Response:
-    return web.json_response({"error": message}, status=status, headers={"Via": VIA})
+def _error(
+    status: int,
+    message: str,
+    *,
+    cache_status: str | None = None,
+    detail: str | None = None,
+) -> web.Response:
+    headers = {"Via": VIA}
+    if cache_status is not None:
+        headers["X-Cache"] = cache_status
+    if detail is not None:
+        headers["Cache-Status"] = detail
+    return web.json_response({"error": message}, status=status, headers=headers)
 
 
 # Admin endpoints -------------------------------------------------------------
