@@ -22,6 +22,7 @@ from yarl import URL
 from caching_proxy import __version__, metrics
 from caching_proxy.cache import (
     CachedResponse,
+    Clock,
     ResponseCache,
     Token,
     base_key,
@@ -107,24 +108,23 @@ class ProxyState:
 STATE = web.AppKey("caching_proxy_state", ProxyState)
 
 
-def create_app(config: ProxyConfig, *, cache: ResponseCache | None = None) -> web.Application:
+def create_app(config: ProxyConfig, *, clock: Clock = time.time) -> web.Application:
     """Build the proxy application.
 
     Args:
-        config: Validated proxy settings.
-        cache: Cache to use instead of a new one built from ``config``.
-            Mainly useful in tests, to inject a fake clock.
+        config: Validated proxy settings. The cache is built from them, so
+            every setting reaches it.
+        clock: Source of the current time for freshness calculations.
+            Tests pass a fake clock to move time without sleeping.
     """
     state = ProxyState(
         config=config,
-        cache=(
-            cache
-            if cache is not None
-            else ResponseCache(
-                max_entries=config.max_entries,
-                default_ttl=config.ttl,
-                stale_window=config.stale_if_error,
-            )
+        cache=ResponseCache(
+            max_entries=config.max_entries,
+            max_bytes=config.max_cache_bytes,
+            default_ttl=config.ttl,
+            stale_window=config.stale_if_error,
+            clock=clock,
         ),
         store=JsonFileStore(config.cache_file) if config.cache_file else None,
     )
@@ -742,6 +742,8 @@ def _collect_stats(state: ProxyState) -> dict[str, Any]:
         "cache": {
             "entries": len(state.cache),
             "max_entries": state.cache.max_entries,
+            "bytes": state.cache.size_bytes,
+            "max_bytes": state.cache.max_bytes,
             "default_ttl": state.cache.default_ttl,
             **state.cache.stats.as_dict(),
         },

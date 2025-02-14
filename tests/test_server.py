@@ -14,7 +14,6 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from caching_proxy.cache import ResponseCache
 from caching_proxy.config import ProxyConfig
 from caching_proxy.server import RedactingAccessLogger, create_app
 
@@ -210,13 +209,7 @@ def make_proxy(
             **overrides,
         }
         config = ProxyConfig(**settings)
-        cache = ResponseCache(
-            max_entries=config.max_entries,
-            default_ttl=config.ttl,
-            stale_window=config.stale_if_error,
-            clock=clock,
-        )
-        client: TestClient = await aiohttp_client(create_app(config, cache=cache))
+        client: TestClient = await aiohttp_client(create_app(config, clock=clock))
         return client
 
     return factory
@@ -329,6 +322,18 @@ async def test_ignoring_cache_control_still_refuses_unsafe_responses(
     proxy.session.cookie_jar.clear()
 
     assert (await proxy.get(path)).headers["X-Cache"] == "MISS"
+
+
+async def test_cache_memory_is_bounded(make_proxy: ProxyFactory) -> None:
+    limit = len(BINARY) * 3 // 2  # room for one image, not two
+    proxy = await make_proxy(max_cache_bytes=limit)
+    await proxy.get("/image?first")
+    await proxy.get("/image?second")  # pushes the first one out
+
+    stats = await (await proxy.get("/__proxy/stats")).json()
+    assert 0 < stats["cache"]["bytes"] <= limit
+    assert stats["cache"]["evictions"] == 1
+    assert (await proxy.get("/image?first")).headers["X-Cache"] == "MISS"
 
 
 async def test_large_bodies_are_served_but_not_cached(

@@ -55,6 +55,11 @@ class CachedResponse:
     #: (``must-revalidate``, ``proxy-revalidate`` or ``s-maxage``).
     allow_stale: bool = True
 
+    @property
+    def size(self) -> int:
+        """Approximate memory held by the entry: its body plus its headers."""
+        return len(self.body) + sum(len(name) + len(value) for name, value in self.headers)
+
     def is_fresh(self, now: float) -> bool:
         return now < self.expires_at
 
@@ -119,6 +124,9 @@ class ResponseCache:
     Args:
         max_entries: Most responses kept before the least recently used one
             is evicted.
+        max_bytes: Most bytes of bodies and headers kept, across all entries.
+            The least recently used entries are evicted until both limits
+            hold, and a single response larger than this is not stored.
         default_ttl: Freshness lifetime used by :meth:`store` when the caller
             does not pass one.
         clock: Returns the current time in seconds. Injected so tests can
@@ -132,12 +140,14 @@ class ResponseCache:
     """
 
     max_entries: int = 1024
+    max_bytes: int = 256 * 1024 * 1024
     default_ttl: float = 300.0
     clock: Clock = time.time
     stale_window: float = 0.0
     revalidate_window: float = 86_400.0
     stats: CacheStats = field(default_factory=CacheStats)
     _entries: OrderedDict[str, CachedResponse] = field(default_factory=OrderedDict, repr=False)
+    _bytes: int = field(default=0, repr=False)
     _version: int = field(default=0, repr=False)
     _generations: dict[str, int] = field(default_factory=dict, repr=False)
     _epoch: int = field(default=0, repr=False)
@@ -146,6 +156,8 @@ class ResponseCache:
     def __post_init__(self) -> None:
         if self.max_entries < 1:
             raise ValueError("max_entries must be at least 1")
+        if self.max_bytes < 1:
+            raise ValueError("max_bytes must be at least 1")
         if self.default_ttl <= 0:
             raise ValueError("default_ttl must be positive")
         if self.stale_window < 0:
@@ -159,6 +171,22 @@ class ResponseCache:
 
     def keys(self) -> Iterator[str]:
         return iter(list(self._entries))
+
+    @property
+    def size_bytes(self) -> int:
+        """Bytes currently held across all entries."""
+        return self._bytes
+
+    def _put(self, key: str, entry: CachedResponse) -> None:
+        old = self._entries.pop(key, None)
+        if old is not None:
+            self._bytes -= old.size
+        self._entries[key] = entry
+        self._bytes += entry.size
+
+    def _remove(self, key: str) -> None:
+        entry = self._entries.pop(key)
+        self._bytes -= entry.size
 
     def _retained(self, entry: CachedResponse, now: float) -> bool:
         """Whether ``entry`` is still worth keeping: fresh, inside the stale
@@ -188,7 +216,7 @@ class ResponseCache:
         if not entry.is_fresh(now):
             self.stats.misses += 1
             if not self._retained(entry, now):
-                del self._entries[key]
+                self._remove(key)
                 self._touch()
                 self.stats.expirations += 1
             return None
@@ -248,8 +276,13 @@ class ResponseCache:
             expires_at=born + lifetime,
             allow_stale=allow_stale,
         )
-        self._entries[key] = entry
-        self._entries.move_to_end(key)
+        if entry.size > self.max_bytes:
+            self.stats.discarded_stores += 1
+            if key in self._entries:
+                self._remove(key)
+                self._touch()
+            return None
+        self._put(key, entry)
         self.stats.stores += 1
         self._evict_overflow()
         self._touch()
@@ -282,7 +315,7 @@ class ResponseCache:
         self.stats.invalidations += 1
         doomed = [k for k in self._entries if base_key(k) == url]
         for k in doomed:
-            del self._entries[k]
+            self._remove(k)
         if not doomed:
             return False
         self._touch()
@@ -292,7 +325,7 @@ class ResponseCache:
         """Remove every key that starts with ``prefix`` and return how many there were."""
         doomed = [key for key in self._entries if key.startswith(prefix)]
         for key in doomed:
-            del self._entries[key]
+            self._remove(key)
         self._epoch += 1  # also cancels in-flight stores under the prefix
         self.stats.invalidations += 1
         if doomed:
@@ -320,6 +353,7 @@ class ResponseCache:
         """Remove every entry and return how many there were."""
         count = len(self._entries)
         self._entries.clear()
+        self._bytes = 0
         self._epoch += 1
         self.stats.invalidations += 1
         self._touch()
@@ -330,15 +364,17 @@ class ResponseCache:
         now = self.clock()
         stale = [key for key, entry in self._entries.items() if not self._retained(entry, now)]
         for key in stale:
-            del self._entries[key]
+            self._remove(key)
         if stale:
             self.stats.expirations += len(stale)
             self._touch()
         return len(stale)
 
     def _evict_overflow(self) -> None:
-        while len(self._entries) > self.max_entries:
-            self._entries.popitem(last=False)
+        while self._entries and (
+            len(self._entries) > self.max_entries or self._bytes > self.max_bytes
+        ):
+            self._remove(next(iter(self._entries)))
             self.stats.evictions += 1
 
     # Persistence support ---------------------------------------------------
@@ -382,8 +418,8 @@ class ResponseCache:
             key=lambda item: item[1].stored_at,
         )
         for key, entry in fresh[-self.max_entries :]:
-            self._entries[key] = entry
-            self._entries.move_to_end(key)
+            if entry.size <= self.max_bytes:
+                self._put(key, entry)
         self._evict_overflow()
         self._touch()
         self.mark_saved(self._version)

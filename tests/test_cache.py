@@ -100,6 +100,47 @@ def test_lru_order_is_exact(cache: ResponseCache) -> None:
     assert list(cache.keys()) == ["/c", "/a", "/d"]
 
 
+def test_total_bytes_are_bounded(clock: FakeClock) -> None:
+    cache = ResponseCache(max_entries=100, max_bytes=250, default_ttl=60, clock=clock)
+    for key in ("/a", "/b", "/c"):
+        cache.store(key, status=200, headers=(), body=b"x" * 100)
+
+    assert list(cache.keys()) == ["/b", "/c"]
+    assert cache.size_bytes == 200
+    assert cache.stats.evictions == 1
+
+
+def test_a_response_bigger_than_the_whole_cache_is_not_stored(clock: FakeClock) -> None:
+    cache = ResponseCache(max_bytes=50, default_ttl=60, clock=clock)
+    put(cache, "/big", b"small")
+
+    assert cache.store("/big", status=200, headers=(), body=b"x" * 51) is None
+    assert "/big" not in cache  # the old, smaller copy is gone too: it is outdated
+    assert cache.size_bytes == 0
+
+
+def test_byte_count_stays_exact_through_every_operation(clock: FakeClock) -> None:
+    cache = ResponseCache(max_entries=3, default_ttl=10, clock=clock)
+    headers = (("Content-Type", "text/plain"),)
+
+    def total() -> int:
+        return sum(entry.size for entry in cache.snapshot().values())
+
+    for key in ("/a", "/b", "/c", "/d"):  # one eviction
+        cache.store(key, status=200, headers=headers, body=key.encode() * 10)
+    cache.store("/b", status=200, headers=headers, body=b"replaced")
+    cache.delete("/c")
+    assert cache.size_bytes == total()
+
+    clock.advance(20)
+    cache.prune_expired()
+    assert cache.size_bytes == 0
+
+    cache.store("/e", status=200, headers=headers, body=b"e")
+    cache.clear()
+    assert cache.size_bytes == 0
+
+
 def test_storing_an_existing_key_replaces_it(cache: ResponseCache, clock: FakeClock) -> None:
     put(cache, "/a", b"old", ttl=5)
     clock.advance(4)

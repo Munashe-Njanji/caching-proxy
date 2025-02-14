@@ -17,6 +17,8 @@ _METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("uptime_seconds", "gauge", "Seconds since the proxy started.", ("uptime_seconds",)),
     ("cache_entries", "gauge", "Responses currently cached.", ("cache", "entries")),
     ("cache_max_entries", "gauge", "Cache capacity in responses.", ("cache", "max_entries")),
+    ("cache_bytes", "gauge", "Bytes held by cached responses.", ("cache", "bytes")),
+    ("cache_capacity_bytes", "gauge", "Cache capacity in bytes.", ("cache", "max_bytes")),
     ("cache_hits_total", "counter", "Requests answered from the cache.", ("cache", "hits")),
     (
         "cache_misses_total",

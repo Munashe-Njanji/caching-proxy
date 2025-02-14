@@ -69,6 +69,7 @@ def test_environment_variables_supply_defaults(
     monkeypatch.setenv("CACHING_PROXY_ORIGIN", "http://origin.test")
     monkeypatch.setenv("CACHING_PROXY_PORT", "8080")
     monkeypatch.setenv("CACHING_PROXY_MAX_ENTRIES", "5")
+    monkeypatch.setenv("CACHING_PROXY_MAX_CACHE_BYTES", "1048576")
     monkeypatch.setenv("CACHING_PROXY_IGNORE_CACHE_CONTROL", "true")
 
     cli.main(["--port", "9090"])
@@ -77,6 +78,7 @@ def test_environment_variables_supply_defaults(
     assert config.origin == "http://origin.test"
     assert config.port == 9090  # the flag wins over the environment
     assert config.max_entries == 5
+    assert config.max_cache_bytes == 1048576
     assert config.respect_cache_control is False
 
 

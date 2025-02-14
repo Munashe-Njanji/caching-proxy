@@ -9,6 +9,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_TTL_SECONDS = 300.0
 DEFAULT_MAX_ENTRIES = 1024
 DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
+DEFAULT_MAX_CACHE_BYTES = 256 * 1024 * 1024
 DEFAULT_CACHE_FILE = "cache_data.json"
 DEFAULT_UPSTREAM_TIMEOUT = 30.0
 DEFAULT_FLUSH_INTERVAL = 30.0
@@ -54,6 +55,8 @@ class ProxyConfig:
         max_entries: Most responses kept before the least recently used is
             evicted.
         max_body_bytes: Responses larger than this are served but not cached.
+        max_cache_bytes: Most memory, in bytes, the cached responses may use
+            in total. Least recently used entries are evicted to stay under it.
         cache_file: JSON file the cache is persisted to, or ``None`` to keep
             the cache in memory only.
         upstream_timeout: Total seconds allowed for one origin request.
@@ -79,6 +82,7 @@ class ProxyConfig:
     ttl: float = DEFAULT_TTL_SECONDS
     max_entries: int = DEFAULT_MAX_ENTRIES
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
+    max_cache_bytes: int = DEFAULT_MAX_CACHE_BYTES
     cache_file: str | None = DEFAULT_CACHE_FILE
     upstream_timeout: float = DEFAULT_UPSTREAM_TIMEOUT
     respect_cache_control: bool = True
@@ -98,6 +102,8 @@ class ProxyConfig:
             raise ConfigError(f"max_entries must be at least 1, got {self.max_entries}")
         if self.max_body_bytes < 0:
             raise ConfigError(f"max_body_bytes must not be negative, got {self.max_body_bytes}")
+        if self.max_cache_bytes < 1:
+            raise ConfigError(f"max_cache_bytes must be at least 1, got {self.max_cache_bytes}")
         if self.upstream_timeout <= 0:
             raise ConfigError(f"upstream_timeout must be positive, got {self.upstream_timeout}")
         if self.stale_if_error < 0:
