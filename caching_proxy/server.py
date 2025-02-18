@@ -8,12 +8,20 @@ import functools
 import hmac
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, web
+from aiohttp import (
+    ClientError,
+    ClientResponse,
+    ClientSession,
+    ClientTimeout,
+    DummyCookieJar,
+    TCPConnector,
+    web,
+)
 from aiohttp.abc import AbstractAccessLogger
 from aiohttp.web import BaseRequest, StreamResponse
 from multidict import CIMultiDict
@@ -76,11 +84,35 @@ class UpstreamResponse:
     response_time: float = 0.0
 
 
+#: Size of the pieces large bodies are relayed in.
+STREAM_CHUNK_BYTES = 64 * 1024
+
+
+@dataclass
+class OpenStream:
+    """An origin response too large to buffer, still open, to be relayed piece by piece.
+
+    ``head`` holds the bytes already read before the size limit was crossed.
+    Whoever receives one must relay it with :func:`_stream_to_client` or
+    release it.
+    """
+
+    response: ClientResponse
+    head: bytes = b""
+
+    @property
+    def status(self) -> int:
+        return self.response.status
+
+    def release(self) -> None:
+        self.response.release()
+
+
 @dataclass(frozen=True)
 class FetchOutcome:
     """The result of a (possibly shared) origin fetch for a cacheable request."""
 
-    response: UpstreamResponse
+    response: UpstreamResponse | OpenStream
     stored: bool
     collapsed: bool = False
     #: The origin confirmed the stored body with 304, so it was not downloaded again.
@@ -215,8 +247,15 @@ async def _lifespan(app: web.Application) -> AsyncIterator[None]:
     # decompression), so the proxy never transforms a representation, which
     # Cache-Control: no-transform forbids, and compressed responses stay
     # compressed in memory and on disk.
+    #
+    # The timeout bounds connecting and each wait for data rather than the
+    # whole exchange, so a large body that keeps arriving is not cut off.
+    # The connector caps concurrent origin connections, so a burst of clients
+    # queues here instead of opening unbounded sockets.
+    timeout = state.config.upstream_timeout
     state.session = ClientSession(
-        timeout=ClientTimeout(total=state.config.upstream_timeout),
+        timeout=ClientTimeout(total=None, connect=timeout, sock_read=timeout),
+        connector=TCPConnector(limit=state.config.upstream_connections),
         cookie_jar=DummyCookieJar(),
         auto_decompress=False,
     )
@@ -259,7 +298,7 @@ async def _flush_periodically(state: ProxyState) -> None:
 # Proxying --------------------------------------------------------------------
 
 
-async def handle_proxy(request: web.Request) -> web.Response:
+async def handle_proxy(request: web.Request) -> web.StreamResponse:
     """Answer a client request from the cache or by forwarding it to the origin."""
     state = request.app[STATE]
     method = request.method
@@ -276,13 +315,24 @@ async def handle_proxy(request: web.Request) -> web.Response:
     try:
         if not cacheable:
             state.bypassed += 1
-            body = await request.read()
-            upstream = await _fetch(state, method, target, upstream_headers, body)
-            logger.info("BYPASS %s %s -> %d", method, redact_target(target), upstream.status)
-            if method not in _SAFE_METHODS and upstream.status < 400:
-                _invalidate_after_write(state, target, upstream)
+            # Nothing here is cached, so neither direction is buffered: the
+            # request body is streamed to the origin and the response back.
+            if request.content_length is not None:
+                upstream_headers.append(("Content-Length", str(request.content_length)))
+            response = await _open(
+                state,
+                method,
+                target,
+                upstream_headers,
+                request.content if request.body_exists else None,
+            )
+            logger.info("BYPASS %s %s -> %d", method, redact_target(target), response.status)
+            if method not in _SAFE_METHODS and response.status < 400:
+                _invalidate_after_write(state, target, response.headers.items())
             reason = "bypass" if method in {"GET", "HEAD"} else "method"
-            return _respond(upstream, "BYPASS", detail=format_cache_status(fwd=reason))
+            return await _stream_to_client(
+                request, OpenStream(response), "BYPASS", format_cache_status(fwd=reason)
+            )
 
         directives = parse_cache_control(get_header(client_headers, "cache-control"))
         if not wants_fresh:
@@ -317,7 +367,12 @@ async def handle_proxy(request: web.Request) -> web.Response:
         if outcome.response.status >= 500 and not wants_fresh:
             stale = _serve_stale(state, key, client_headers)
             if stale is not None:
+                if isinstance(outcome.response, OpenStream):
+                    outcome.response.release()
                 return stale
+        if isinstance(outcome.response, OpenStream):
+            detail = format_cache_status(fwd="request" if wants_fresh else "miss")
+            return await _stream_to_client(request, outcome.response, "MISS", detail)
         if outcome.revalidated:
             # The body came from the cache; the origin only confirmed it.
             refreshed = state.cache.peek(key)
@@ -389,15 +444,30 @@ async def _fetch_shared(
             return FetchOutcome(
                 shared.response, stored=True, collapsed=True, revalidated=shared.revalidated
             )
-        # The response was not shareable (for example it varies on request
-        # headers), so this client needs its own copy.
-        own = await _fetch(state, "GET", base_key(key), headers, b"")
+        # The response was not shareable (it varies on request headers, or is
+        # too large to buffer and so can't be fanned out), so this client
+        # needs its own copy.
+        own = await _fetch(state, "GET", base_key(key), headers)
         return FetchOutcome(own, stored=False)
 
     task = asyncio.create_task(_fetch_and_store(state, key, headers))
     state.inflight[key] = task
     task.add_done_callback(functools.partial(_forget_inflight, state.inflight, key))
-    return await asyncio.shield(task)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # This client went away. If the fetch hands back an open stream, it
+        # was meant for this client alone, so close it rather than leak it.
+        task.add_done_callback(_release_unclaimed_stream)
+        raise
+
+
+def _release_unclaimed_stream(task: asyncio.Task[FetchOutcome]) -> None:
+    if task.cancelled() or task.exception() is not None:
+        return
+    outcome = task.result()
+    if isinstance(outcome.response, OpenStream):
+        outcome.response.release()
 
 
 def _forget_inflight(
@@ -426,7 +496,15 @@ async def _fetch_and_store(
     if validators:
         state.revalidations += 1
 
-    upstream = await _fetch(state, "GET", base_key(key), request_headers, b"")
+    upstream = await _fetch(state, "GET", base_key(key), request_headers)
+    if isinstance(upstream, OpenStream):
+        # Over --max-body-bytes: relay it, never buffer or store it.
+        logger.info(
+            "MISS GET %s -> %d (too large to cache, streaming)", redact_target(key), upstream.status
+        )
+        if upstream.status < 500 and key in state.cache:
+            _invalidate(state, key)
+        return FetchOutcome(upstream, stored=False)
     if upstream.status == 304 and previous is not None and validators:
         return _apply_not_modified(state, key, previous, upstream, token)
     config = state.config
@@ -438,7 +516,7 @@ async def _fetch_and_store(
         request_time=upstream.request_time,
         response_time=upstream.response_time,
     )
-    if freshness is None or len(upstream.body) > config.max_body_bytes:
+    if freshness is None:
         logger.info("MISS GET %s -> %d (not cacheable)", redact_target(key), upstream.status)
         if upstream.status < 500 and key in state.cache:
             # The origin has answered with something newer than what is
@@ -561,14 +639,16 @@ def _same_origin_key(origin: str, target: str, reference: str) -> str | None:
     return path + (f"?{resolved.query}" if resolved.query else "")
 
 
-def _invalidate_after_write(state: ProxyState, target: str, upstream: UpstreamResponse) -> None:
+def _invalidate_after_write(
+    state: ProxyState, target: str, response_headers: Iterable[tuple[str, str]]
+) -> None:
     """Apply RFC 9111 section 4.4: a successful unsafe request invalidates its target.
 
     The ``Location`` and ``Content-Location`` of the response are invalidated
     too when they point at the same origin.
     """
     keys = {target}
-    for name, value in upstream.headers:
+    for name, value in response_headers:
         if name.lower() in {"location", "content-location"}:
             key = _same_origin_key(state.config.origin, target, value)
             if key is not None:
@@ -578,34 +658,104 @@ def _invalidate_after_write(state: ProxyState, target: str, upstream: UpstreamRe
             logger.info("Invalidated %s after a successful write", redact_target(key))
 
 
+async def _open(
+    state: ProxyState,
+    method: str,
+    target: str,
+    headers: list[tuple[str, str]],
+    data: Any = None,
+) -> ClientResponse:
+    """Send one request to the origin and return the response with its body unread.
+
+    The caller owns the response and must read it fully or release it.
+    """
+    session = state.session
+    if session is None:
+        raise RuntimeError("the proxy is not running")
+    url = URL(state.config.origin + target, encoded=True)
+    return await session.request(
+        method,
+        url,
+        headers=CIMultiDict(headers),
+        data=data,
+        allow_redirects=state.config.follow_redirects,
+    )
+
+
 async def _fetch(
     state: ProxyState,
     method: str,
     target: str,
     headers: list[tuple[str, str]],
-    body: bytes,
-) -> UpstreamResponse:
-    """Send one request to the origin and read the whole response."""
-    session = state.session
-    if session is None:
-        raise RuntimeError("the proxy is not running")
-    url = URL(state.config.origin + target, encoded=True)
+) -> UpstreamResponse | OpenStream:
+    """Fetch from the origin, buffering the body only while it fits in --max-body-bytes.
+
+    Small responses come back fully read. A response that declares, or turns
+    out to have, a larger body comes back as an :class:`OpenStream`, so peak
+    memory per request stays bounded by the limit however large the origin's
+    answer is.
+    """
+    limit = state.config.max_body_bytes
     request_time = state.cache.clock()
-    async with session.request(
-        method,
-        url,
-        headers=CIMultiDict(headers),
-        data=body or None,
-        allow_redirects=state.config.follow_redirects,
-    ) as response:
-        payload = await response.read()
+    response = await _open(state, method, target, headers)
+    keep_open = False
+    try:
+        if response.content_length is not None and response.content_length > limit:
+            keep_open = True
+            return OpenStream(response)
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in response.content.iter_chunked(STREAM_CHUNK_BYTES):
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > limit:
+                keep_open = True
+                return OpenStream(response, head=b"".join(chunks))
         return UpstreamResponse(
             status=response.status,
             headers=tuple(filter_response_headers(response.headers.items())),
-            body=payload,
+            body=b"".join(chunks),
             request_time=request_time,
             response_time=state.cache.clock(),
         )
+    finally:
+        if not keep_open:
+            response.release()
+
+
+async def _stream_to_client(
+    request: web.Request, upstream: OpenStream, cache_status: str, detail: str
+) -> web.StreamResponse:
+    """Relay an open origin response to the client piece by piece, without buffering it."""
+    origin = upstream.response
+    headers: CIMultiDict[str] = CIMultiDict(filter_response_headers(origin.headers.items()))
+    headers["X-Cache"] = cache_status
+    headers["Cache-Status"] = detail
+    headers.add("Via", VIA)
+    response = web.StreamResponse(status=origin.status, headers=headers)
+    if origin.content_length is not None:
+        # The body is relayed unmodified, so the origin's length still holds.
+        response.content_length = origin.content_length
+    try:
+        await response.prepare(request)
+        if request.method != "HEAD":
+            if upstream.head:
+                await response.write(upstream.head)
+            async for chunk in origin.content.iter_chunked(STREAM_CHUNK_BYTES):
+                await response.write(chunk)
+        await response.write_eof()
+    except (ClientError, asyncio.TimeoutError) as exc:
+        # The status line has gone out, so the only honest signal left is to
+        # cut the connection short rather than end the body cleanly.
+        logger.warning(
+            "Origin stopped mid-response for %s: %s",
+            redact_target(request.raw_path),
+            type(exc).__name__,
+        )
+        response.force_close()
+    finally:
+        upstream.release()
+    return response
 
 
 def _upstream_headers(request: web.Request, encoding: str) -> list[tuple[str, str]]:

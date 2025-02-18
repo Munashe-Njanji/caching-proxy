@@ -12,6 +12,7 @@ DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_CACHE_BYTES = 256 * 1024 * 1024
 DEFAULT_CACHE_FILE = "cache_data.json"
 DEFAULT_UPSTREAM_TIMEOUT = 30.0
+DEFAULT_UPSTREAM_CONNECTIONS = 100
 DEFAULT_FLUSH_INTERVAL = 30.0
 DEFAULT_ADMIN_PREFIX = "/__proxy"
 MIN_ADMIN_TOKEN_LENGTH = 16
@@ -59,7 +60,10 @@ class ProxyConfig:
             in total. Least recently used entries are evicted to stay under it.
         cache_file: JSON file the cache is persisted to, or ``None`` to keep
             the cache in memory only.
-        upstream_timeout: Total seconds allowed for one origin request.
+        upstream_timeout: Seconds allowed to connect to the origin, and for
+            each wait for data from it.
+        upstream_connections: Most connections open to the origin at once.
+            Requests beyond that wait for a free connection.
         respect_cache_control: Honour the origin's ``Cache-Control``,
             ``Vary`` and ``Set-Cookie`` headers when deciding what to cache.
         follow_redirects: Follow origin redirects and return (and cache) the
@@ -85,6 +89,7 @@ class ProxyConfig:
     max_cache_bytes: int = DEFAULT_MAX_CACHE_BYTES
     cache_file: str | None = DEFAULT_CACHE_FILE
     upstream_timeout: float = DEFAULT_UPSTREAM_TIMEOUT
+    upstream_connections: int = DEFAULT_UPSTREAM_CONNECTIONS
     respect_cache_control: bool = True
     follow_redirects: bool = True
     stale_if_error: float = 0.0
@@ -106,6 +111,10 @@ class ProxyConfig:
             raise ConfigError(f"max_cache_bytes must be at least 1, got {self.max_cache_bytes}")
         if self.upstream_timeout <= 0:
             raise ConfigError(f"upstream_timeout must be positive, got {self.upstream_timeout}")
+        if self.upstream_connections < 1:
+            raise ConfigError(
+                f"upstream_connections must be at least 1, got {self.upstream_connections}"
+            )
         if self.stale_if_error < 0:
             raise ConfigError(f"stale_if_error must not be negative, got {self.stale_if_error}")
         if self.flush_interval <= 0:

@@ -53,6 +53,7 @@ def test_admin_prefix_is_normalised() -> None:
         {"max_body_bytes": -1},
         {"max_cache_bytes": 0},
         {"upstream_timeout": 0},
+        {"upstream_connections": 0},
         {"flush_interval": -5},
         {"stale_if_error": -1},
         {"admin_prefix": "/"},

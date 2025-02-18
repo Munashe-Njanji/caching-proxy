@@ -25,6 +25,7 @@ from caching_proxy.config import (
     DEFAULT_MAX_CACHE_BYTES,
     DEFAULT_MAX_ENTRIES,
     DEFAULT_TTL_SECONDS,
+    DEFAULT_UPSTREAM_CONNECTIONS,
     DEFAULT_UPSTREAM_TIMEOUT,
     ConfigError,
     ProxyConfig,
@@ -91,7 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-body-bytes",
         type=int,
         default=_env("MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES),
-        help="responses larger than this are served but not cached",
+        help="responses larger than this are streamed to the client, never buffered or cached",
     )
     parser.add_argument(
         "--max-cache-bytes",
@@ -120,7 +121,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--upstream-timeout",
         type=float,
         default=_env("UPSTREAM_TIMEOUT", DEFAULT_UPSTREAM_TIMEOUT),
-        help="seconds allowed for one origin request before answering 504",
+        help="seconds allowed to connect to the origin and for each wait for data (then 504)",
+    )
+    parser.add_argument(
+        "--upstream-connections",
+        type=int,
+        default=_env("UPSTREAM_CONNECTIONS", DEFAULT_UPSTREAM_CONNECTIONS),
+        help="most connections open to the origin at once; further requests wait",
     )
     parser.add_argument(
         "--ignore-cache-control",
@@ -261,6 +268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_cache_bytes=args.max_cache_bytes,
             cache_file=cache_file,
             upstream_timeout=args.upstream_timeout,
+            upstream_connections=args.upstream_connections,
             respect_cache_control=not args.ignore_cache_control,
             follow_redirects=not args.no_follow_redirects,
             stale_if_error=args.stale_if_error,

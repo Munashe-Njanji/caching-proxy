@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import socket
 from collections import Counter
@@ -18,6 +19,7 @@ from caching_proxy.config import ProxyConfig
 from caching_proxy.server import RedactingAccessLogger, create_app
 
 BINARY = bytes(range(256)) * 4
+LARGE = bytes(range(256)) * 8192  # 2 MiB
 
 
 class FakeClock:
@@ -67,6 +69,9 @@ class Origin:
         self.app.router.add_get("/redirect", self.redirect)
         self.app.router.add_get("/etag", self.etag)
         self.app.router.add_get("/aged", self.aged)
+        self.app.router.add_get("/large", self.large)
+        self.app.router.add_get("/large-chunked", self.large_chunked)
+        self.app.router.add_post("/upload", self.upload)
         self.app.router.add_get("/strict", self.strict)
         self.flip_mode = "ok"
         self.app.router.add_get("/flip", self.flip)
@@ -139,6 +144,24 @@ class Origin:
     async def strict(self, request: web.Request) -> web.Response:
         directive = request.query.get("cc", "max-age=10, must-revalidate")
         return web.json_response({"ok": True}, headers={"Cache-Control": directive})
+
+    async def large(self, request: web.Request) -> web.Response:
+        await asyncio.sleep(self.delay)
+        return web.Response(body=LARGE, content_type="application/octet-stream")
+
+    async def large_chunked(self, request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse()  # no Content-Length: the size is only known by reading
+        await response.prepare(request)
+        for offset in range(0, len(LARGE), 100_000):
+            await response.write(LARGE[offset : offset + 100_000])
+        await response.write_eof()
+        return response
+
+    async def upload(self, request: web.Request) -> web.Response:
+        size = 0
+        async for chunk in request.content.iter_chunked(65536):
+            size += len(chunk)
+        return web.json_response({"received": size})
 
     async def aged(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True}, headers={"Cache-Control": "max-age=60", "Age": "50"})
@@ -345,6 +368,54 @@ async def test_large_bodies_are_served_but_not_cached(
 
     assert (await first.json())["products"] == ["laptop", "phone"]
     assert second.headers["X-Cache"] == "MISS"
+
+
+@pytest.mark.parametrize("path", ["/large", "/large-chunked"])
+async def test_oversized_responses_are_streamed_intact_and_not_cached(
+    make_proxy: ProxyFactory, origin: Origin, path: str
+) -> None:
+    proxy = await make_proxy(max_body_bytes=64 * 1024)
+
+    first = await proxy.get(path)
+    second = await proxy.get(path)
+
+    assert await first.read() == LARGE
+    assert await second.read() == LARGE
+    assert first.headers["X-Cache"] == second.headers["X-Cache"] == "MISS"
+    assert origin.calls[path] == 2
+    stats = await (await proxy.get("/__proxy/stats")).json()
+    assert stats["cache"]["entries"] == 0
+
+
+async def test_streamed_responses_keep_the_origin_length(make_proxy: ProxyFactory) -> None:
+    proxy = await make_proxy(max_body_bytes=64 * 1024)
+
+    response = await proxy.get("/large")
+
+    assert response.headers["Content-Length"] == str(len(LARGE))
+    head = await proxy.head("/large")
+    assert await head.read() == b""
+
+
+async def test_concurrent_oversized_requests_each_get_the_full_body(
+    make_proxy: ProxyFactory, origin: Origin
+) -> None:
+    proxy = await make_proxy(max_body_bytes=64 * 1024)
+    origin.delay = 0.1
+
+    responses = await asyncio.gather(*(proxy.get("/large") for _ in range(4)))
+
+    for response in responses:
+        assert await response.read() == LARGE
+
+
+async def test_uploads_are_streamed_to_the_origin(proxy: TestClient) -> None:
+    body = b"x" * (5 * 1024 * 1024)  # above aiohttp's 1 MiB default for buffered bodies
+
+    response = await proxy.post("/upload", data=io.BytesIO(body))
+
+    assert response.status == 200
+    assert await response.json() == {"received": len(body)}
 
 
 async def test_binary_bodies_survive_caching(proxy: TestClient) -> None:
