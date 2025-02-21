@@ -77,6 +77,12 @@ _METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         ("requests", "upstream_errors"),
     ),
     (
+        "persistence_failures_total",
+        "counter",
+        "Failed attempts to save the cache file.",
+        ("persistence", "failures"),
+    ),
+    (
         "inflight_fetches",
         "gauge",
         "Origin fetches currently in progress.",

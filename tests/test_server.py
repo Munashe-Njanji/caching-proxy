@@ -1139,3 +1139,55 @@ async def test_proxy_log_lines_redact_query_values(
 
     assert "hunter2" not in caplog.text
     assert "/products?api_key=*" in caplog.text
+
+
+async def test_overlapping_saves_cannot_resurrect_purged_entries(
+    make_proxy: ProxyFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time as real_time
+
+    from caching_proxy import server as server_module
+    from caching_proxy.storage import JsonFileStore
+
+    original_save = JsonFileStore.save
+    order: list[int] = []
+    first_save_started = threading.Event()
+
+    def slow_save(self: JsonFileStore, entries: Any) -> None:
+        if not first_save_started.is_set():
+            first_save_started.set()
+            real_time.sleep(0.3)  # the first save is slow...
+        order.append(len(entries))
+        original_save(self, entries)
+
+    monkeypatch.setattr(JsonFileStore, "save", slow_save)
+    proxy = await make_proxy()
+    await proxy.get("/products")
+    state = proxy.server.app[server_module.STATE]
+
+    periodic = asyncio.ensure_future(server_module._flush(state))  # snapshot has 1 entry
+    await asyncio.to_thread(first_save_started.wait)
+    await proxy.delete("/__proxy/cache")  # ...and a purge saves an empty cache meanwhile
+    await periodic
+
+    assert order == [1, 0]  # the purge's save ran second, so it wins
+    assert JsonFileStore(tmp_path / "cache.json").load() == {}
+
+
+async def test_a_failing_save_is_counted_not_fatal(
+    make_proxy: ProxyFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from caching_proxy.storage import JsonFileStore
+
+    def broken_save(self: JsonFileStore, entries: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(JsonFileStore, "save", broken_save)
+    proxy = await make_proxy()
+    await proxy.get("/products")
+    await proxy.delete("/__proxy/cache", params={"key": "/nothing"})  # triggers a save
+
+    stats = await (await proxy.get("/__proxy/stats")).json()
+    assert stats["persistence"]["failures"] == 1
+    assert (await proxy.get("/products")).headers["X-Cache"] == "HIT"

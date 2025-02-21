@@ -135,6 +135,8 @@ class ProxyState:
     revalidations: int = 0
     revalidated_unchanged: int = 0
     upstream_errors: int = 0
+    persistence_failures: int = 0
+    flush_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 STATE = web.AppKey("caching_proxy_state", ProxyState)
@@ -274,18 +276,29 @@ async def _lifespan(app: web.Application) -> AsyncIterator[None]:
 
 
 async def _flush(state: ProxyState) -> None:
-    """Save the cache to disk if it changed since the last save."""
-    if state.store is None or not state.cache.dirty:
+    """Save the cache to disk if it changed since the last save.
+
+    Saves run one at a time. Without the lock, a periodic save and a save
+    after a purge could overlap in their worker threads, and the older
+    snapshot could finish last and put purged entries back on disk. With it,
+    each save takes its snapshot only once the previous save has finished,
+    so the newest state is always the one written last.
+    """
+    if state.store is None:
         return
-    version = state.cache.version
-    snapshot = state.cache.snapshot()
-    try:
-        await asyncio.to_thread(state.store.save, snapshot)
-    except OSError:
-        logger.exception("Could not save the cache to %s", state.store.path)
-        return
-    state.cache.mark_saved(version)
-    logger.debug("Saved %d cached responses to %s", len(snapshot), state.store.path)
+    async with state.flush_lock:
+        if not state.cache.dirty:
+            return
+        version = state.cache.version
+        snapshot = state.cache.snapshot()
+        try:
+            await asyncio.to_thread(state.store.save, snapshot)
+        except OSError:
+            state.persistence_failures += 1
+            logger.exception("Could not save the cache to %s", state.store.path)
+            return
+        state.cache.mark_saved(version)
+        logger.debug("Saved %d cached responses to %s", len(snapshot), state.store.path)
 
 
 async def _flush_periodically(state: ProxyState) -> None:
@@ -909,6 +922,7 @@ def _collect_stats(state: ProxyState) -> dict[str, Any]:
         "persistence": {
             "file": str(state.store.path) if state.store else None,
             "unsaved_changes": state.cache.dirty,
+            "failures": state.persistence_failures,
         },
     }
 
