@@ -34,6 +34,7 @@ from caching_proxy.cache import (
     ResponseCache,
     Token,
     base_key,
+    under_path,
     variant_key,
 )
 from caching_proxy.config import ProxyConfig
@@ -954,7 +955,7 @@ async def handle_purge(request: web.Request) -> web.Response:
         removed = int(_invalidate(state, key))
     elif prefix is not None:
         removed = state.cache.delete_prefix(prefix)
-        for inflight_key in [k for k in state.inflight if k.startswith(prefix)]:
+        for inflight_key in [k for k in state.inflight if under_path(k, prefix)]:
             del state.inflight[inflight_key]
     else:
         removed = state.cache.clear()

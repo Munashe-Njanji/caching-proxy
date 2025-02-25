@@ -104,3 +104,15 @@ jobs:
           done
           docker logs proxy
           exit 1
+      - name: Check the health check follows a custom admin prefix
+        run: |
+          docker run -d --name proxy-custom -p 3001:3000 \
+            -e CACHING_PROXY_ORIGIN=https://example.com \
+            -e CACHING_PROXY_ADMIN_PREFIX=/_ops caching-proxy:ci
+          for _ in $(seq 1 40); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' proxy-custom)
+            [ "$status" = healthy ] && exit 0
+            sleep 2
+          done
+          docker logs proxy-custom
+          exit 1

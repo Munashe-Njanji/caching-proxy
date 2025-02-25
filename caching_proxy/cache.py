@@ -36,6 +36,23 @@ def base_key(key: str) -> str:
     return key.partition(VARIANT_SEPARATOR)[0]
 
 
+def under_path(key: str, prefix: str) -> bool:
+    """Whether ``key`` is ``prefix`` itself or lies beneath it as a path.
+
+    ``/products`` matches ``/products``, ``/products?page=2`` and
+    ``/products/42``, but not ``/products-old`` or ``/products2``. A prefix
+    ending in ``/`` matches only what is beneath it.
+
+    >>> [under_path(k, "/products") for k in ("/products/42", "/products2")]
+    [True, False]
+    """
+    url = base_key(key)
+    if prefix.endswith("/"):
+        return url.startswith(prefix)
+    path = url.partition("?")[0]
+    return path == prefix or path.startswith(prefix + "/")
+
+
 @dataclass(frozen=True)
 class CachedResponse:
     """A stored origin response.
@@ -322,8 +339,11 @@ class ResponseCache:
         return True
 
     def delete_prefix(self, prefix: str) -> int:
-        """Remove every key that starts with ``prefix`` and return how many there were."""
-        doomed = [key for key in self._entries if key.startswith(prefix)]
+        """Remove every entry at or beneath the path ``prefix`` (see :func:`under_path`).
+
+        Returns how many entries were removed.
+        """
+        doomed = [key for key in self._entries if under_path(key, prefix)]
         for key in doomed:
             self._remove(key)
         self._epoch += 1  # also cancels in-flight stores under the prefix

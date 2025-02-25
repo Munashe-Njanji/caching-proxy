@@ -5,6 +5,7 @@ from caching_proxy.cache import (
     CacheStats,
     ResponseCache,
     base_key,
+    under_path,
     variant_key,
 )
 
@@ -225,13 +226,31 @@ def test_delete_removes_every_encoding_variant(cache: ResponseCache) -> None:
     )
 
 
-def test_delete_prefix(cache: ResponseCache) -> None:
-    put(cache, "/products?page=1")
-    put(cache, "/products/1")
-    put(cache, "/users")
+@pytest.mark.parametrize(
+    ("key", "prefix", "expected"),
+    [
+        ("/products", "/products", True),
+        ("/products?page=2", "/products", True),
+        ("/products/42", "/products", True),
+        ("/products/42 ae=gzip", "/products", True),
+        ("/products-old", "/products", False),
+        ("/products2", "/products", False),
+        ("/products", "/products/", False),
+        ("/products/42", "/products/", True),
+        ("/anything", "/", True),
+    ],
+)
+def test_under_path(key: str, prefix: str, expected: bool) -> None:
+    assert under_path(key, prefix) is expected
+
+
+def test_delete_prefix_is_path_aware() -> None:
+    cache = ResponseCache(max_entries=10)
+    for key in ("/products?page=1", "/products/1", "/products-old", "/products2", "/users"):
+        put(cache, key)
 
     assert cache.delete_prefix("/products") == 2
-    assert list(cache.keys()) == ["/users"]
+    assert list(cache.keys()) == ["/products-old", "/products2", "/users"]
     assert cache.delete_prefix("/nothing") == 0
 
 
