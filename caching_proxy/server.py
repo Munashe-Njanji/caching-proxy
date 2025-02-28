@@ -53,6 +53,7 @@ from caching_proxy.headers import (
     response_freshness,
     stale_allowed,
 )
+from caching_proxy.logs import REQUEST_ID_HEADER, choose_request_id, current_request_id
 from caching_proxy.redaction import redact_target
 from caching_proxy.storage import JsonFileStore
 
@@ -163,7 +164,7 @@ def create_app(config: ProxyConfig, *, clock: Clock = time.time) -> web.Applicat
         ),
         store=JsonFileStore(config.cache_file) if config.cache_file else None,
     )
-    app = web.Application()
+    app = web.Application(middlewares=[request_id_middleware])
     app[STATE] = state
     app.cleanup_ctx.append(_lifespan)
 
@@ -202,9 +203,32 @@ def run(config: ProxyConfig) -> None:
         create_app(config),
         host=config.host,
         port=config.port,
-        print=lambda message: logger.info(message.strip("=\n ")),
+        print=lambda message: logger.info(message.splitlines()[0].strip("= ")),
         access_log_class=RedactingAccessLogger,
     )
+
+
+REQUEST_ID_KEY = "caching_proxy.request_id"
+
+
+@web.middleware
+async def request_id_middleware(
+    request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+) -> web.StreamResponse:
+    """Give every request an ID, log under it, forward it and send it back."""
+    request_id = choose_request_id(request.headers.get(REQUEST_ID_HEADER))
+    request[REQUEST_ID_KEY] = request_id
+    token = current_request_id.set(request_id)
+    try:
+        response = await handler(request)
+    except web.HTTPException as exc:
+        exc.headers[REQUEST_ID_HEADER] = request_id
+        raise
+    finally:
+        current_request_id.reset(token)
+    if not response.prepared:  # streamed responses set it before sending headers
+        response.headers[REQUEST_ID_HEADER] = request_id
+    return response
 
 
 class RedactingAccessLogger(AbstractAccessLogger):
@@ -216,17 +240,31 @@ class RedactingAccessLogger(AbstractAccessLogger):
     """
 
     def log(self, request: BaseRequest, response: StreamResponse, time: float) -> None:
+        path = redact_target(request.raw_path)
+        cache = response.headers.get("X-Cache", "-")
         self.logger.info(
             '%s "%s %s HTTP/%d.%d" %d %s %s %.4fs',
             request.remote or "-",
             request.method,
-            redact_target(request.raw_path),
+            path,
             request.version.major,
             request.version.minor,
             response.status,
             response.body_length,
-            response.headers.get("X-Cache", "-"),
+            cache,
             time,
+            extra={
+                # The request has finished, so the context variable is gone;
+                # the ID travels on the request object instead.
+                "request_id": request.get(REQUEST_ID_KEY, "-"),
+                "client": request.remote,
+                "method": request.method,
+                "path": path,
+                "status": response.status,
+                "bytes": response.body_length,
+                "cache": cache,
+                "duration_ms": round(time * 1000, 3),
+            },
         )
 
 
@@ -743,6 +781,7 @@ async def _stream_to_client(
     """Relay an open origin response to the client piece by piece, without buffering it."""
     origin = upstream.response
     headers: CIMultiDict[str] = CIMultiDict(filter_response_headers(origin.headers.items()))
+    headers[REQUEST_ID_HEADER] = request[REQUEST_ID_KEY]
     headers["X-Cache"] = cache_status
     headers["Cache-Status"] = detail
     headers.add("Via", VIA)
@@ -792,6 +831,8 @@ def _upstream_headers(request: web.Request, encoding: str) -> list[tuple[str, st
     headers.append(("X-Forwarded-Proto", request.scheme))
     headers.append(("Via", f"{prior_via}, {VIA}" if prior_via else VIA))
     headers.append(("Accept-Encoding", encoding or "identity"))
+    headers = [(n, v) for n, v in headers if n.lower() != REQUEST_ID_HEADER.lower()]
+    headers.append((REQUEST_ID_HEADER, request[REQUEST_ID_KEY]))
     return headers
 
 

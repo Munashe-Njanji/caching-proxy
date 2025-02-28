@@ -1128,6 +1128,9 @@ def test_access_log_redacts_query_values(caplog: pytest.LogCaptureFixture) -> No
     assert "hunter2" not in caplog.text
     assert '"GET /reset?token=*&user=* HTTP/1.1" 200' in caplog.text
     assert "MISS" in caplog.text
+    (record,) = caplog.records
+    assert record.path == "/reset?token=*&user=*"  # type: ignore[attr-defined]
+    assert record.cache == "MISS"  # type: ignore[attr-defined]
 
 
 async def test_proxy_log_lines_redact_query_values(
@@ -1191,3 +1194,49 @@ async def test_a_failing_save_is_counted_not_fatal(
     stats = await (await proxy.get("/__proxy/stats")).json()
     assert stats["persistence"]["failures"] == 1
     assert (await proxy.get("/products")).headers["X-Cache"] == "HIT"
+
+
+async def test_every_response_carries_a_request_id(proxy: TestClient) -> None:
+    miss = await proxy.get("/products")
+    hit = await proxy.get("/products")
+    error = await proxy.get("/__proxy/nope")
+
+    ids = {miss.headers["X-Request-ID"], hit.headers["X-Request-ID"], error.headers["X-Request-ID"]}
+    assert len(ids) == 3
+    assert all(len(value) == 32 for value in ids)
+
+
+async def test_client_request_ids_are_kept_and_forwarded(proxy: TestClient) -> None:
+    response = await proxy.get("/headers", headers={"X-Request-ID": "trace-abc"})
+    seen = await response.json()
+
+    assert response.headers["X-Request-ID"] == "trace-abc"
+    assert seen["X-Request-ID"] == "trace-abc"
+
+
+async def test_unsafe_request_ids_are_replaced(proxy: TestClient) -> None:
+    response = await proxy.get("/headers", headers={"X-Request-ID": "bad id with spaces"})
+
+    assert response.headers["X-Request-ID"] != "bad id with spaces"
+    assert (await response.json())["X-Request-ID"] == response.headers["X-Request-ID"]
+
+
+async def test_streamed_responses_carry_the_request_id(make_proxy: ProxyFactory) -> None:
+    proxy = await make_proxy(max_body_bytes=1024)
+
+    response = await proxy.get("/large", headers={"X-Request-ID": "big-1"})
+    await response.read()
+
+    assert response.headers["X-Request-ID"] == "big-1"
+
+
+async def test_log_lines_carry_the_request_id(
+    proxy: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    from caching_proxy.logs import RequestIdFilter
+
+    caplog.handler.addFilter(RequestIdFilter())
+    with caplog.at_level(logging.INFO, logger="caching_proxy"):
+        await proxy.get("/products", headers={"X-Request-ID": "follow-me"})
+
+    assert any(getattr(r, "request_id", None) == "follow-me" for r in caplog.records)

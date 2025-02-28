@@ -10,12 +10,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import logging
 import os
 import urllib.request
 from collections.abc import Sequence
 
-from caching_proxy import __version__
+from caching_proxy import __version__, logs
 from caching_proxy.config import (
     DEFAULT_ADMIN_PREFIX,
     DEFAULT_CACHE_FILE,
@@ -34,7 +33,6 @@ from caching_proxy.storage import JsonFileStore
 
 ENV_PREFIX = "CACHING_PROXY_"
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
-LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 
 
 def _env(name: str, default: object = None) -> str | None:
@@ -175,6 +173,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="how much to log",
     )
     parser.add_argument(
+        "--log-format",
+        choices=("text", "json"),
+        default=_env("LOG_FORMAT", "text"),
+        help="readable text, or one JSON object per line for log pipelines",
+    )
+    parser.add_argument(
         "--log-file",
         default=_env("LOG_FILE"),
         help="also write logs to this file",
@@ -221,19 +225,16 @@ def purge_running_proxy(
     return removed if isinstance(removed, int) else None
 
 
-def configure_logging(level: str, log_file: str | None = None) -> None:
-    """Log to stderr, and to ``log_file`` as well when one is given."""
-    handlers: list[logging.Handler] = [logging.StreamHandler()]
-    if log_file:
-        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
-    logging.basicConfig(level=level, format=LOG_FORMAT, handlers=handlers, force=True)
+def configure_logging(level: str, log_file: str | None = None, fmt: str = "text") -> None:
+    """Set up logging; see :func:`caching_proxy.logs.configure_logging`."""
+    logs.configure_logging(level, log_file, fmt)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``caching-proxy`` command. Returns the exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    configure_logging(args.log_level, args.log_file)
+    configure_logging(args.log_level, args.log_file, args.log_format)
     cache_file: str | None = None if args.no_persist else args.cache_file
 
     if args.clear_cache:

@@ -84,6 +84,12 @@ def test_environment_variables_supply_defaults(
     assert config.respect_cache_control is False
 
 
+def test_log_format_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert cli.build_parser().parse_args(["--log-format", "json"]).log_format == "json"
+    monkeypatch.setenv("CACHING_PROXY_LOG_FORMAT", "json")
+    assert cli.build_parser().parse_args([]).log_format == "json"
+
+
 def test_log_level_is_case_insensitive(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CACHING_PROXY_LOG_LEVEL", "debug")
     assert cli.build_parser().parse_args([]).log_level == "DEBUG"
