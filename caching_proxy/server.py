@@ -139,6 +139,7 @@ class ProxyState:
     upstream_errors: int = 0
     persistence_failures: int = 0
     flush_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    metrics: metrics.Registry = field(default_factory=metrics.Registry)
 
 
 STATE = web.AppKey("caching_proxy_state", ProxyState)
@@ -164,7 +165,7 @@ def create_app(config: ProxyConfig, *, clock: Clock = time.time) -> web.Applicat
         ),
         store=JsonFileStore(config.cache_file) if config.cache_file else None,
     )
-    app = web.Application(middlewares=[request_id_middleware])
+    app = web.Application(middlewares=[request_id_middleware, metrics_middleware])
     app[STATE] = state
     app.cleanup_ctx.append(_lifespan)
 
@@ -229,6 +230,44 @@ async def request_id_middleware(
     if not response.prepared:  # streamed responses set it before sending headers
         response.headers[REQUEST_ID_HEADER] = request_id
     return response
+
+
+BODY_BYTES_KEY = "caching_proxy.body_bytes"
+_CACHE_RESULTS = frozenset({"HIT", "MISS", "BYPASS"})
+
+
+@web.middleware
+async def metrics_middleware(
+    request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+) -> web.StreamResponse:
+    """Time every proxied request and count its status and bytes (admin calls excluded)."""
+    state = request.app[STATE]
+    prefix = state.config.admin_prefix
+    if request.path == prefix or request.path.startswith(prefix + "/"):
+        return await handler(request)
+    started = time.perf_counter()
+    try:
+        response = await handler(request)
+    except Exception:
+        _record_request(state, "ERROR", 500, 0, time.perf_counter() - started)
+        raise
+    cache = response.headers.get("X-Cache", "")
+    cache = cache if cache in _CACHE_RESULTS else "ERROR"
+    if BODY_BYTES_KEY in request:
+        sent = int(request[BODY_BYTES_KEY])
+    elif request.method == "HEAD" or not isinstance(response, web.Response):
+        sent = 0
+    else:
+        sent = len(response.body) if isinstance(response.body, bytes) else 0
+    _record_request(state, cache, response.status, sent, time.perf_counter() - started)
+    return response
+
+
+def _record_request(state: ProxyState, cache: str, status: int, sent: int, seconds: float) -> None:
+    registry = state.metrics
+    registry.request_duration.observe(seconds, cache)
+    registry.responses.inc(1, cache, metrics.status_class(status))
+    registry.response_bytes.inc(sent, cache)
 
 
 class RedactingAccessLogger(AbstractAccessLogger):
@@ -725,13 +764,27 @@ async def _open(
     if session is None:
         raise RuntimeError("the proxy is not running")
     url = URL(state.config.origin + target, encoded=True)
-    return await session.request(
-        method,
-        url,
-        headers=CIMultiDict(headers),
-        data=data,
-        allow_redirects=state.config.follow_redirects,
+    registry = state.metrics
+    started = time.perf_counter()
+    try:
+        response = await session.request(
+            method,
+            url,
+            headers=CIMultiDict(headers),
+            data=data,
+            allow_redirects=state.config.follow_redirects,
+        )
+    except asyncio.TimeoutError:
+        registry.upstream_duration.observe(time.perf_counter() - started, "timeout")
+        registry.upstream_timeouts.inc()
+        raise
+    except ClientError:
+        registry.upstream_duration.observe(time.perf_counter() - started, "error")
+        raise
+    registry.upstream_duration.observe(
+        time.perf_counter() - started, metrics.status_class(response.status)
     )
+    return response
 
 
 async def _fetch(
@@ -762,7 +815,9 @@ async def _fetch(
             size += len(chunk)
             if size > limit:
                 keep_open = True
+                state.metrics.upstream_bytes.inc(size)
                 return OpenStream(response, head=b"".join(chunks))
+        state.metrics.upstream_bytes.inc(size)
         return UpstreamResponse(
             status=response.status,
             headers=tuple(filter_response_headers(response.headers.items())),
@@ -789,13 +844,18 @@ async def _stream_to_client(
     if origin.content_length is not None:
         # The body is relayed unmodified, so the origin's length still holds.
         response.content_length = origin.content_length
+    sent = 0
+    registry = request.app[STATE].metrics
     try:
         await response.prepare(request)
         if request.method != "HEAD":
             if upstream.head:
                 await response.write(upstream.head)
+                sent += len(upstream.head)
             async for chunk in origin.content.iter_chunked(STREAM_CHUNK_BYTES):
                 await response.write(chunk)
+                sent += len(chunk)
+                registry.upstream_bytes.inc(len(chunk))
         await response.write_eof()
     except (ClientError, asyncio.TimeoutError) as exc:
         # The status line has gone out, so the only honest signal left is to
@@ -808,6 +868,7 @@ async def _stream_to_client(
         response.force_close()
     finally:
         upstream.release()
+        request[BODY_BYTES_KEY] = sent
     return response
 
 
@@ -976,7 +1037,8 @@ async def handle_stats(request: web.Request) -> web.Response:
 
 async def handle_metrics(request: web.Request) -> web.Response:
     """The same counters in Prometheus text format, for scraping."""
-    text = metrics.render(_collect_stats(request.app[STATE]))
+    state = request.app[STATE]
+    text = metrics.render(_collect_stats(state), state.metrics)
     return web.Response(body=text.encode("utf-8"), headers={"Content-Type": metrics.CONTENT_TYPE})
 
 

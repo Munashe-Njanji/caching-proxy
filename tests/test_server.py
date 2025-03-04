@@ -1240,3 +1240,37 @@ async def test_log_lines_carry_the_request_id(
         await proxy.get("/products", headers={"X-Request-ID": "follow-me"})
 
     assert any(getattr(r, "request_id", None) == "follow-me" for r in caplog.records)
+
+
+async def test_latency_traffic_and_error_metrics(make_proxy: ProxyFactory, origin: Origin) -> None:
+    proxy = await make_proxy(upstream_timeout=0.2)
+    await proxy.get("/products")  # MISS
+    await proxy.get("/products")  # HIT
+    await proxy.post("/echo", data=b"x")  # BYPASS
+    origin.delay = 1.0
+    await proxy.get("/slow")  # times out: 504
+    await proxy.get("/__proxy/stats")  # admin calls are not counted
+
+    text = await (await proxy.get("/__proxy/metrics")).text()
+
+    assert 'caching_proxy_request_duration_seconds_count{cache="HIT"} 1' in text
+    assert 'caching_proxy_request_duration_seconds_count{cache="MISS"} 1' in text
+    assert 'caching_proxy_request_duration_seconds_count{cache="BYPASS"} 1' in text
+    assert 'caching_proxy_responses_total{cache="ERROR",status_class="5xx"} 1' in text
+    assert 'caching_proxy_upstream_request_duration_seconds_count{outcome="2xx"} 2' in text
+    assert 'caching_proxy_upstream_request_duration_seconds_count{outcome="timeout"} 1' in text
+    assert "caching_proxy_upstream_timeouts_total 1" in text
+    assert "stats" not in text  # no path labels, ever
+
+
+async def test_byte_counters_cover_buffered_and_streamed_bodies(make_proxy: ProxyFactory) -> None:
+    proxy = await make_proxy(max_body_bytes=64 * 1024)
+    await (await proxy.get("/image")).read()
+    await (await proxy.get("/image")).read()
+    await (await proxy.get("/large")).read()
+
+    text = await (await proxy.get("/__proxy/metrics")).text()
+
+    assert f'caching_proxy_response_bytes_total{{cache="HIT"}} {len(BINARY)}' in text
+    assert f'caching_proxy_response_bytes_total{{cache="MISS"}} {len(BINARY) + len(LARGE)}' in text
+    assert f"caching_proxy_upstream_response_bytes_total {len(BINARY) + len(LARGE)}" in text
