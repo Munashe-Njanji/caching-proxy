@@ -14,7 +14,7 @@ import os
 import urllib.request
 from collections.abc import Sequence
 
-from caching_proxy import __version__, logs
+from caching_proxy import __version__, logs, tracing
 from caching_proxy.config import (
     DEFAULT_ADMIN_PREFIX,
     DEFAULT_CACHE_FILE,
@@ -166,6 +166,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--otel",
+        action="store_true",
+        default=_env_flag("OTEL"),
+        help=(
+            "export OpenTelemetry traces over OTLP (configure with the standard "
+            'OTEL_EXPORTER_OTLP_* variables; needs pip install "caching-proxy[otel]")'
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         type=str.upper,
         choices=LOG_LEVELS,
@@ -276,9 +285,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             flush_interval=args.flush_interval,
             admin_prefix=args.admin_prefix,
             admin_token=args.admin_token,
+            tracing=args.otel,
         )
     except ConfigError as exc:
         parser.error(str(exc))
+
+    if config.tracing:
+        try:
+            tracing.setup_opentelemetry()
+        except RuntimeError as exc:
+            parser.error(str(exc))
 
     # Imported here so --help, --version and --clear-cache work without
     # loading the HTTP stack.

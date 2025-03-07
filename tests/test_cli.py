@@ -84,6 +84,24 @@ def test_environment_variables_supply_defaults(
     assert config.respect_cache_control is False
 
 
+def test_otel_without_the_extra_is_a_clear_error(
+    captured_run: list[ProxyConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from caching_proxy import tracing
+
+    def missing() -> None:
+        raise RuntimeError('Tracing needs the otel extra: pip install "caching-proxy[otel]"')
+
+    monkeypatch.setattr(tracing, "setup_opentelemetry", missing)
+    with pytest.raises(SystemExit):
+        cli.main(["--origin", "https://dummyjson.com", "--otel"])
+
+    assert "caching-proxy[otel]" in capsys.readouterr().err
+    assert captured_run == []
+
+
 def test_log_format_option(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cli.build_parser().parse_args(["--log-format", "json"]).log_format == "json"
     monkeypatch.setenv("CACHING_PROXY_LOG_FORMAT", "json")

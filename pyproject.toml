@@ -39,6 +39,12 @@ dev = [
     "pre-commit>=3.7",
 ]
 
+otel = [
+    "opentelemetry-api>=1.24",
+    "opentelemetry-sdk>=1.24",
+    "opentelemetry-exporter-otlp-proto-http>=1.24",
+]
+
 [project.scripts]
 caching-proxy = "caching_proxy.cli:main"
 caching-proxy-client = "caching_proxy.client:main"
@@ -71,6 +77,10 @@ known-first-party = ["caching_proxy"]
 python_version = "3.10"
 strict = true
 warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = "opentelemetry.*"
+ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = "tests.*"

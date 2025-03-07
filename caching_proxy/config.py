@@ -75,6 +75,7 @@ class ProxyConfig:
         flush_interval: Seconds between background saves of the cache file.
         admin_prefix: Path prefix of the built-in health, stats and purge
             endpoints.
+        tracing: Emit OpenTelemetry spans (needs the ``otel`` extra).
         admin_token: Bearer token required by every admin endpoint except
             health. ``None`` leaves them open, which is only sensible when
             the proxy listens on loopback.
@@ -95,6 +96,7 @@ class ProxyConfig:
     stale_if_error: float = 0.0
     flush_interval: float = DEFAULT_FLUSH_INTERVAL
     admin_prefix: str = DEFAULT_ADMIN_PREFIX
+    tracing: bool = False
     admin_token: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:

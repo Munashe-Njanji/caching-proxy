@@ -231,8 +231,9 @@ def make_proxy(
             "flush_interval": 3600,
             **overrides,
         }
+        tracing = settings.pop("tracing", None)
         config = ProxyConfig(**settings)
-        client: TestClient = await aiohttp_client(create_app(config, clock=clock))
+        client: TestClient = await aiohttp_client(create_app(config, clock=clock, tracing=tracing))
         return client
 
     return factory
@@ -1274,3 +1275,39 @@ async def test_byte_counters_cover_buffered_and_streamed_bodies(make_proxy: Prox
     assert f'caching_proxy_response_bytes_total{{cache="HIT"}} {len(BINARY)}' in text
     assert f'caching_proxy_response_bytes_total{{cache="MISS"}} {len(BINARY) + len(LARGE)}' in text
     assert f"caching_proxy_upstream_response_bytes_total {len(BINARY) + len(LARGE)}" in text
+
+
+async def test_requests_are_traced_end_to_end(make_proxy: ProxyFactory, origin: Origin) -> None:
+    from tests.test_tracing import fake_tracing
+
+    tracing, tracer = fake_tracing()
+    proxy = await make_proxy(tracing=tracing)
+
+    seen = await (await proxy.get("/headers?token=secret")).json()
+    await proxy.get("/products")
+    await proxy.get("/products")
+
+    server_spans = [s for s in tracer.spans if s.kind == "SERVER"]
+    client_spans = [s for s in tracer.spans if s.kind == "CLIENT"]
+    assert len(server_spans) == 3
+    assert len(client_spans) == 2  # the HIT never reached the origin
+    assert all(c.parent in server_spans for c in client_spans)
+    assert seen["traceparent"].startswith("00-")  # the origin can join the trace
+    assert server_spans[0].attributes["url.path"] == "/headers?token=*"
+    assert [s.attributes["caching_proxy.cache"] for s in server_spans] == ["MISS", "MISS", "HIT"]
+    assert client_spans[0].attributes["http.response.status_code"] == 200
+
+
+async def test_origin_failures_are_recorded_on_the_client_span(make_proxy: ProxyFactory) -> None:
+    from tests.test_tracing import fake_tracing
+
+    tracing, tracer = fake_tracing()
+    proxy = await make_proxy(origin=f"http://127.0.0.1:{free_port()}", tracing=tracing)
+
+    await proxy.get("/products")
+
+    client = next(s for s in tracer.spans if s.kind == "CLIENT")
+    server = next(s for s in tracer.spans if s.kind == "SERVER")
+    assert client.exceptions
+    assert client.attributes["error.type"] == "ClientConnectorError"
+    assert server.attributes["error.type"] == "502"

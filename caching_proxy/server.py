@@ -56,6 +56,7 @@ from caching_proxy.headers import (
 from caching_proxy.logs import REQUEST_ID_HEADER, choose_request_id, current_request_id
 from caching_proxy.redaction import redact_target
 from caching_proxy.storage import JsonFileStore
+from caching_proxy.tracing import Tracing
 
 logger = logging.getLogger(__name__)
 
@@ -140,12 +141,15 @@ class ProxyState:
     persistence_failures: int = 0
     flush_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     metrics: metrics.Registry = field(default_factory=metrics.Registry)
+    tracing: Tracing = field(default_factory=Tracing)
 
 
 STATE = web.AppKey("caching_proxy_state", ProxyState)
 
 
-def create_app(config: ProxyConfig, *, clock: Clock = time.time) -> web.Application:
+def create_app(
+    config: ProxyConfig, *, clock: Clock = time.time, tracing: Tracing | None = None
+) -> web.Application:
     """Build the proxy application.
 
     Args:
@@ -153,7 +157,10 @@ def create_app(config: ProxyConfig, *, clock: Clock = time.time) -> web.Applicat
             every setting reaches it.
         clock: Source of the current time for freshness calculations.
             Tests pass a fake clock to move time without sleeping.
+        tracing: Tracing to use instead of the one ``config.tracing`` selects.
     """
+    if tracing is None:
+        tracing = Tracing.from_opentelemetry() if config.tracing else Tracing()
     state = ProxyState(
         config=config,
         cache=ResponseCache(
@@ -164,6 +171,7 @@ def create_app(config: ProxyConfig, *, clock: Clock = time.time) -> web.Applicat
             clock=clock,
         ),
         store=JsonFileStore(config.cache_file) if config.cache_file else None,
+        tracing=tracing,
     )
     app = web.Application(middlewares=[request_id_middleware, metrics_middleware])
     app[STATE] = state
@@ -246,11 +254,22 @@ async def metrics_middleware(
     if request.path == prefix or request.path.startswith(prefix + "/"):
         return await handler(request)
     started = time.perf_counter()
-    try:
-        response = await handler(request)
-    except Exception:
-        _record_request(state, "ERROR", 500, 0, time.perf_counter() - started)
-        raise
+    attributes = {
+        "http.request.method": request.method,
+        "url.path": redact_target(request.raw_path),
+        "caching_proxy.request_id": request.get(REQUEST_ID_KEY, "-"),
+    }
+    with state.tracing.server_span(request.method, request.headers, attributes) as span:
+        try:
+            response = await handler(request)
+        except Exception:
+            _record_request(state, "ERROR", 500, 0, time.perf_counter() - started)
+            raise
+        if span is not None:
+            span.set_attribute("http.response.status_code", response.status)
+            span.set_attribute("caching_proxy.cache", response.headers.get("X-Cache", "ERROR"))
+            if response.status >= 500:
+                span.set_attribute("error.type", str(response.status))
     cache = response.headers.get("X-Cache", "")
     cache = cache if cache in _CACHE_RESULTS else "ERROR"
     if BODY_BYTES_KEY in request:
@@ -765,26 +784,42 @@ async def _open(
         raise RuntimeError("the proxy is not running")
     url = URL(state.config.origin + target, encoded=True)
     registry = state.metrics
-    started = time.perf_counter()
-    try:
-        response = await session.request(
-            method,
-            url,
-            headers=CIMultiDict(headers),
-            data=data,
-            allow_redirects=state.config.follow_redirects,
+    attributes = {
+        "http.request.method": method,
+        "server.address": url.host or "",
+        "url.path": redact_target(target),
+    }
+    with state.tracing.client_span(method, attributes) as span:
+        headers = list(headers)
+        state.tracing.inject(headers)  # traceparent for the origin's own spans
+        started = time.perf_counter()
+        try:
+            response = await session.request(
+                method,
+                url,
+                headers=CIMultiDict(headers),
+                data=data,
+                allow_redirects=state.config.follow_redirects,
+            )
+        except asyncio.TimeoutError as exc:
+            registry.upstream_duration.observe(time.perf_counter() - started, "timeout")
+            registry.upstream_timeouts.inc()
+            if span is not None:
+                span.record_exception(exc)
+                span.set_attribute("error.type", "timeout")
+            raise
+        except ClientError as exc:
+            registry.upstream_duration.observe(time.perf_counter() - started, "error")
+            if span is not None:
+                span.record_exception(exc)
+                span.set_attribute("error.type", type(exc).__name__)
+            raise
+        registry.upstream_duration.observe(
+            time.perf_counter() - started, metrics.status_class(response.status)
         )
-    except asyncio.TimeoutError:
-        registry.upstream_duration.observe(time.perf_counter() - started, "timeout")
-        registry.upstream_timeouts.inc()
-        raise
-    except ClientError:
-        registry.upstream_duration.observe(time.perf_counter() - started, "error")
-        raise
-    registry.upstream_duration.observe(
-        time.perf_counter() - started, metrics.status_class(response.status)
-    )
-    return response
+        if span is not None:
+            span.set_attribute("http.response.status_code", response.status)
+        return response
 
 
 async def _fetch(
