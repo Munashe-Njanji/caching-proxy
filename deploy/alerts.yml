@@ -1,0 +1,36 @@
+groups:
+  - name: caching-proxy
+    rules:
+      - alert: CachingProxyOriginErrors
+        expr: rate(caching_proxy_upstream_errors_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: The origin is failing for more than one request in ten seconds.
+
+      - alert: CachingProxyHitRatioLow
+        expr: |
+          sum(rate(caching_proxy_cache_hits_total[15m]))
+            / clamp_min(sum(rate(caching_proxy_cache_hits_total[15m])) + sum(rate(caching_proxy_cache_misses_total[15m])), 1e-9)
+          < 0.2
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: Fewer than one in five cacheable requests are hits; check TTLs and Cache-Control.
+
+      - alert: CachingProxyPersistenceFailing
+        expr: increase(caching_proxy_persistence_failures_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: The cache file could not be saved; restarts will start cold.
+
+      - alert: CachingProxyCacheFull
+        expr: caching_proxy_cache_bytes / caching_proxy_cache_capacity_bytes > 0.95
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: The cache is at its byte limit and evicting; consider --max-cache-bytes.

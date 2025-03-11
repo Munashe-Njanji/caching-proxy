@@ -1,0 +1,49 @@
+# A local observability stack: the proxy, Prometheus scraping its metrics,
+# and Grafana with a ready-made dashboard.
+#
+#   docker compose -f deploy/docker-compose.yml up --build
+#
+# Proxy:      http://localhost:3000   (forwards to $ORIGIN, default dummyjson.com)
+# Prometheus: http://localhost:9090
+# Grafana:    http://localhost:3001   (anonymous viewer access)
+#
+# The admin token below is for this local demo only. Use a real secret, kept
+# out of version control, anywhere else.
+services:
+  proxy:
+    build: ..
+    environment:
+      CACHING_PROXY_ORIGIN: ${ORIGIN:-https://dummyjson.com}
+      CACHING_PROXY_ADMIN_TOKEN: local-demo-admin-token-change-me
+      CACHING_PROXY_LOG_FORMAT: json
+      CACHING_PROXY_STALE_IF_ERROR: "300"
+    ports:
+      - "3000:3000"
+    volumes:
+      - proxy-cache:/data
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - proxy
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+
+volumes:
+  proxy-cache:
