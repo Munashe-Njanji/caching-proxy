@@ -6,7 +6,7 @@ ORIGIN ?= https://dummyjson.com
 IMAGE ?= caching-proxy
 
 .DEFAULT_GOAL := help
-.PHONY: help install lint format typecheck test coverage check run client docker-build docker-run clean
+.PHONY: help install lint format typecheck test coverage check run client bench docker-build docker-run clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
@@ -39,6 +39,9 @@ run: ## Start the proxy (override with PORT=... ORIGIN=...)
 
 client: ## Send two rounds of requests through a running proxy
 	caching-proxy-client http://localhost:$(PORT)
+
+bench: ## Run the benchmark against a local origin and write docs/benchmarks-latest.md
+	$(PYTHON) bench/benchmark.py --output docs/benchmarks-latest.md
 
 docker-build: ## Build the Docker image
 	docker build -t $(IMAGE) .

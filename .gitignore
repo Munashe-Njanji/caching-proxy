@@ -29,3 +29,6 @@ cache_data.json
 .idea/
 .vscode/
 .DS_Store
+
+# Local benchmark output (docs/benchmarks.md holds the published run)
+docs/benchmarks-latest.md
