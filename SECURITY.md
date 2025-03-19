@@ -1,0 +1,23 @@
+# Security
+
+## Reporting a problem
+
+Please report security issues privately, using "Report a vulnerability" on the repository's
+Security tab, rather than in a public issue.
+
+## Running it safely
+
+- **Set an admin token when the proxy is reachable from other machines.** Without
+  `CACHING_PROXY_ADMIN_TOKEN`, the stats, metrics, cache listing and purge endpoints are open to
+  anyone who can reach the port. The proxy logs a warning when it listens beyond loopback without
+  one. The Docker image listens on `0.0.0.0`, so set it there. Pass the token through the
+  environment rather than `--admin-token`, which shows in process listings.
+- **Put TLS in front of it.** The proxy speaks plain HTTP to clients. Terminate TLS at a load
+  balancer or reverse proxy.
+- **Know what it shares.** It is a shared cache: it never stores responses to requests with
+  `Authorization` or `Cookie`, responses that set cookies, `private` or `no-store` responses, or
+  responses that vary on request headers. Origins that personalise responses without saying so
+  through these headers should not be put behind a shared cache.
+- **Logs are redacted.** Query-string values are replaced with `*` in every log line, and origin
+  URLs with credentials in them are rejected.
+- **One process per cache file.** Two processes writing the same file overwrite each other.
