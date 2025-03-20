@@ -7,48 +7,66 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![roadmap.sh project](https://img.shields.io/badge/roadmap.sh-caching%20server-black)](https://roadmap.sh/projects/caching-server)
 
-An asynchronous HTTP caching proxy written in Python with [aiohttp](https://docs.aiohttp.org/).
-Put it in front of any HTTP API and repeated requests are answered from memory instead of
-travelling to the origin again.
+An asynchronous HTTP caching reverse proxy written in Python with [aiohttp](https://docs.aiohttp.org/).
+Put it in front of an HTTP API and repeated requests are answered from memory instead of travelling
+to the origin again.
 
 ```console
 $ caching-proxy --port 3000 --origin https://dummyjson.com
 
-$ curl -si http://localhost:3000/products | grep -i x-cache
+$ curl -si http://localhost:3000/products | grep -iE 'x-cache|cache-status'
 X-Cache: MISS
-$ curl -si http://localhost:3000/products | grep -i x-cache
+Cache-Status: caching-proxy; fwd=miss; stored
+$ curl -si http://localhost:3000/products | grep -iE 'x-cache|cache-status'
 X-Cache: HIT
+Cache-Status: caching-proxy; hit; ttl=299
 ```
 
 It started as my solution to the [roadmap.sh Caching Proxy project](https://roadmap.sh/projects/caching-server)
-and has since been hardened into something closer to what you would run for real: bounded memory,
-correct HTTP semantics, protection against cache stampedes, resilience when the origin is down,
-observability, tests and a container image. Every requirement of the original brief still holds,
-and [a test suite checks each one](#roadmapsh-requirements).
+and grew into a study of what a shared HTTP cache has to get right: keeping users isolated,
+invalidating correctly, following RFC 9111 on freshness and revalidation, bounding memory, and being
+observable. Every requirement of the original brief still holds, and
+[a test suite checks each one](#roadmapsh-requirements).
+
+On a local benchmark against an origin with 50 ms latency, cache hits were about 20 times faster
+than going to the origin (median 2.4 ms against 52 ms), a miss added about a millisecond, and 100
+simultaneous requests for one uncached URL reached the origin once.
+[Method, full results and caveats](docs/benchmarks.md).
 
 ## Features
 
-- **`X-Cache: HIT | MISS | BYPASS`** on every response, plus the standard
-  [`Cache-Status`](https://www.rfc-editor.org/rfc/rfc9211) header that says *why*, and `Age` and
-  `Via`.
-- **LRU eviction with per-entry TTLs**, so memory stays bounded and stale data expires.
-- **Respects HTTP caching rules**: honours `Cache-Control` (`no-store`, `no-cache`, `private`,
-  `max-age`, `s-maxage`), never shares responses that set cookies or vary on request headers, and
-  passes authenticated requests straight through.
-- **Request coalescing**: a burst of identical misses becomes a single origin request.
-- **Conditional requests**: `If-None-Match` and `If-Modified-Since` get `304 Not Modified` when the
-  client's copy is current.
-- **Stale-if-error**: optionally keeps serving expired copies while the origin is down or failing.
-- **Correct proxying**: forwards every HTTP method, keeps query strings in the cache key, relays
-  binary bodies byte for byte, follows redirects (so `http://` origins work), strips hop-by-hop
-  headers and adds `X-Forwarded-*`.
-- **Survives restarts**: the cache is saved atomically to a JSON file and reloaded on start-up.
-- **Admin endpoints** for health checks, JSON statistics, Prometheus metrics, listing what is
-  cached and purging by key, by path prefix or entirely.
-- **Graceful failure**: `502` when the origin is unreachable and `504` when it is too slow.
-- **Configurable by flags or environment variables**, and shipped as a non-root Docker image.
-- **Tested end to end** against a real local origin server, linted with Ruff and type-checked with
-  mypy in strict mode.
+**Caching that follows HTTP**
+- `X-Cache: HIT | MISS | BYPASS` on every response, plus the standard
+  [`Cache-Status`](https://www.rfc-editor.org/rfc/rfc9211) header that says *why*.
+- Freshness and age as [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111) defines them:
+  `s-maxage`, `max-age`, `Expires`, `Date` and upstream `Age` all count.
+- Expired entries are **revalidated** with `ETag` / `Last-Modified`; a `304` reuses the stored body.
+- `304 Not Modified` for clients that already hold the current version.
+- Client directives `no-cache`, `no-store`, `max-age` and `only-if-cached`.
+- Optional **stale-if-error**, which respects `must-revalidate` and `proxy-revalidate`.
+
+**Correct and safe as a shared cache**
+- Never stores responses to `Authorization`/`Cookie` requests, responses that set cookies, or
+  `private`, `no-store` and `Vary`-dependent responses, and keeps no cookies in its upstream session.
+- Successful `POST`/`PUT`/`PATCH`/`DELETE` **invalidate** the URL (and its `Location`), and a
+  generation check stops in-flight fetches from putting stale data back.
+- Bodies are relayed byte for byte (`no-transform` holds), with one cache entry per accepted
+  encoding.
+- Range requests, other preconditions and GET bodies bypass the cache instead of being mishandled.
+
+**Bounded and resilient**
+- LRU eviction by entry count **and total bytes**; large bodies are **streamed**, never buffered.
+- Request coalescing: a stampede of identical misses becomes one origin request.
+- Atomic, serialised persistence to a JSON file, so the cache survives restarts.
+- `502` / `504` on origin failure, a cap on origin connections, graceful shutdown.
+
+**Observable and operable**
+- Prometheus metrics with latency histograms, traffic and error counters, and a ready-made
+  **Grafana dashboard** and alert rules.
+- **Request IDs** end to end and optional **JSON logs**, with query-string values redacted.
+- Optional **OpenTelemetry** tracing over OTLP.
+- Admin endpoints for health, stats, listing and purging, protected by a bearer token.
+- Configured by flags or environment variables; ships as a non-root Docker image.
 
 ## Quick start
 
@@ -83,35 +101,55 @@ python proxy_client.py http://localhost:3000
 
 ```bash
 docker build -t caching-proxy .
-docker run --rm -p 3000:3000 -e CACHING_PROXY_ORIGIN=https://dummyjson.com caching-proxy
+docker run --rm -p 3000:3000 \
+  -e CACHING_PROXY_ORIGIN=https://dummyjson.com \
+  -e CACHING_PROXY_ADMIN_TOKEN="$(openssl rand -hex 24)" \
+  caching-proxy
 ```
 
-Mount a volume on `/data` to keep the cache between container restarts.
+The image listens on `0.0.0.0`, so set an admin token. Mount a volume on `/data` to keep the cache
+between container restarts.
+
+### With the monitoring stack
+
+```bash
+docker compose -f deploy/docker-compose.yml up --build
+```
+
+This starts the proxy, Prometheus scraping its metrics, and Grafana on
+[localhost:3001](http://localhost:3001) with the Caching Proxy dashboard: hit ratio, latency
+percentiles by cache result, origin latency and errors, bandwidth served from cache, coalescing,
+revalidation and evictions.
 
 ## Usage
 
 ```text
 caching-proxy --origin URL [--port 3000] [options]
-caching-proxy --clear-cache [--cache-file PATH]
+caching-proxy --clear-cache [--port 3000] [--cache-file PATH]
 ```
 
 | Flag | Environment variable | Default | What it does |
 | --- | --- | --- | --- |
-| `--origin` | `CACHING_PROXY_ORIGIN` | (required) | Server to forward requests to. May include a base path, e.g. `https://api.example.com/v1`. |
+| `--origin` | `CACHING_PROXY_ORIGIN` | (required) | Server to forward to. May include a base path, e.g. `https://api.example.com/v1`. No credentials in the URL. |
 | `--port` | `CACHING_PROXY_PORT` | `3000` | Port to listen on. |
 | `--host` | `CACHING_PROXY_HOST` | `127.0.0.1` | Interface to bind. Use `0.0.0.0` to accept outside connections. |
 | `--ttl` | `CACHING_PROXY_TTL` | `300` | Seconds a response stays fresh when the origin does not say. |
-| `--max-entries` | `CACHING_PROXY_MAX_ENTRIES` | `1024` | Responses kept before the least recently used is evicted. |
-| `--max-body-bytes` | `CACHING_PROXY_MAX_BODY_BYTES` | `10485760` | Larger responses are served but not cached. |
+| `--max-entries` | `CACHING_PROXY_MAX_ENTRIES` | `1024` | Most responses kept. |
+| `--max-cache-bytes` | `CACHING_PROXY_MAX_CACHE_BYTES` | `268435456` | Most memory, in bytes, the cached responses may use in total. |
+| `--max-body-bytes` | `CACHING_PROXY_MAX_BODY_BYTES` | `10485760` | Larger responses are streamed to the client, never buffered or cached. |
 | `--cache-file` | `CACHING_PROXY_CACHE_FILE` | `cache_data.json` | Where the cache is saved between runs. |
 | `--no-persist` | `CACHING_PROXY_NO_PERSIST` | off | Keep the cache in memory only. |
 | `--flush-interval` | `CACHING_PROXY_FLUSH_INTERVAL` | `30` | Seconds between background saves. |
-| `--upstream-timeout` | `CACHING_PROXY_UPSTREAM_TIMEOUT` | `30` | Seconds allowed per origin request before answering `504`. |
-| `--ignore-cache-control` | `CACHING_PROXY_IGNORE_CACHE_CONTROL` | off | Cache every `200` for `--ttl`, whatever the origin's headers say. |
+| `--upstream-timeout` | `CACHING_PROXY_UPSTREAM_TIMEOUT` | `30` | Seconds allowed to connect to the origin and for each wait for data, then `504`. |
+| `--upstream-connections` | `CACHING_PROXY_UPSTREAM_CONNECTIONS` | `100` | Most connections open to the origin at once. |
 | `--stale-if-error` | `CACHING_PROXY_STALE_IF_ERROR` | `0` | Seconds an expired response may still be served if the origin fails or answers `5xx`. `0` is off. |
-| `--no-follow-redirects` | `CACHING_PROXY_NO_FOLLOW_REDIRECTS` | off | Pass origin redirects back to the client instead of following them. |
+| `--ignore-cache-control` | `CACHING_PROXY_IGNORE_CACHE_CONTROL` | off | Use `--ttl` instead of the origin's freshness directives. `no-store`, `private`, `Set-Cookie` and `Vary` still apply. |
+| `--no-follow-redirects` | `CACHING_PROXY_NO_FOLLOW_REDIRECTS` | off | Pass origin redirects back instead of following them. |
 | `--admin-prefix` | `CACHING_PROXY_ADMIN_PREFIX` | `/__proxy` | Path prefix of the admin endpoints. |
+| `--admin-token` | `CACHING_PROXY_ADMIN_TOKEN` | none | Bearer token required by every admin endpoint except health (16 characters or more). |
+| `--otel` | `CACHING_PROXY_OTEL` | off | Export OpenTelemetry traces (needs `pip install "caching-proxy[otel]"`). |
 | `--log-level` | `CACHING_PROXY_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
+| `--log-format` | `CACHING_PROXY_LOG_FORMAT` | `text` | `text`, or `json` for one JSON object per line. |
 | `--log-file` | `CACHING_PROXY_LOG_FILE` | none | Also write logs to this file. |
 | `--clear-cache` | | | Empty the cache of a running proxy and the cache file, then exit. |
 
@@ -120,62 +158,45 @@ Flags take precedence over environment variables. Run `caching-proxy --help` for
 ### Clearing the cache
 
 ```bash
-caching-proxy --clear-cache                                           # running proxy and cache file
-curl -X DELETE "http://localhost:3000/__proxy/cache?key=/products"    # one entry
-curl -X DELETE "http://localhost:3000/__proxy/cache?prefix=/products" # everything under /products
+caching-proxy --clear-cache                       # the running proxy and the cache file
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:3000/__proxy/cache?key=/products"     # one URL, every encoding
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:3000/__proxy/cache?prefix=/products"  # /products and everything beneath it
 ```
 
-`--clear-cache` first asks a proxy running on `--host`/`--port` (default `127.0.0.1:3000`) to empty
-its in-memory cache, then empties the cache file, and tells you what it cleared in each place. It
-works whether or not a proxy is running.
+`--clear-cache` first asks a proxy running on `--host`/`--port` to empty its in-memory cache (sending
+`CACHING_PROXY_ADMIN_TOKEN` if set), then empties the file, and reports what it cleared in each
+place. It works whether or not a proxy is running.
 
 ### Admin endpoints
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /__proxy/health` | Liveness check for load balancers and the Docker `HEALTHCHECK`. |
-| `GET /__proxy/stats` | Entries, hits, misses, hit ratio, evictions, coalesced and bypassed requests, 304s, origin errors. |
-| `GET /__proxy/metrics` | The same counters in Prometheus text format, ready to scrape. |
-| `GET /__proxy/cache` | Every cached key with its status, size, age, remaining freshness and whether it is stale. |
-| `DELETE /__proxy/cache` | Purge everything, one entry with `?key=/path?query`, or a subtree with `?prefix=/path`. |
+| `GET /__proxy/health` | Liveness check. Always public. |
+| `GET /__proxy/stats` | JSON counters: entries, bytes, hits, misses, hit ratio, evictions, invalidations, coalesced and bypassed requests, revalidations, 304s, origin and persistence errors. |
+| `GET /__proxy/metrics` | Prometheus text format: the same counters plus latency histograms and byte counters. |
+| `GET /__proxy/cache` | Every cached entry with its URL, encoding, status, size, age, remaining freshness and whether it is stale. |
+| `DELETE /__proxy/cache` | Purge everything, one URL with `?key=`, or a path and everything beneath it with `?prefix=`. |
 
-`GET /__proxy/stats` returns JSON shaped like this:
-
-```json
-{
-  "version": "1.1.0",
-  "origin": "https://dummyjson.com",
-  "uptime_seconds": 42.0,
-  "cache": {"entries": 3, "max_entries": 1024, "default_ttl": 300.0, "hits": 3, "misses": 3,
-            "stores": 3, "evictions": 0, "expirations": 0, "stale_hits": 0, "hit_ratio": 0.5},
-  "requests": {"coalesced": 0, "bypassed": 0, "not_modified": 0, "upstream_errors": 0,
-               "in_flight": 0},
-  "persistence": {"file": "cache_data.json", "unsaved_changes": true}
-}
-```
+With `--admin-token`, every endpoint except health needs `Authorization: Bearer <token>`. Admin
+responses are never cached, and unknown paths under the prefix get a `404` instead of being
+forwarded to the origin.
 
 ## How it decides what to cache
 
+The short version, with the full rules in [docs/cache-semantics.md](docs/cache-semantics.md):
+
 | Situation | Result |
 | --- | --- |
-| `GET`, stored copy is fresh | Served from memory, `X-Cache: HIT` with `Age`. |
-| Client sends `If-None-Match` or `If-Modified-Since` that matches | `304 Not Modified`, no body. |
-| `HEAD` | Answered from the `GET` entry; a miss fetches with `GET` so the body can be stored. |
-| `POST`, `PUT`, `PATCH`, `DELETE`, ... | Forwarded untouched, `X-Cache: BYPASS`. |
-| Request has `Authorization` or `Cookie` | Forwarded, never cached (`BYPASS`), so one user's data is never served to another. |
-| Request has `Cache-Control: no-store` | `BYPASS`. |
-| Request has `Cache-Control: no-cache` or `Pragma: no-cache` | Refetched from the origin; the fresh copy replaces the stored one. |
-| Origin redirects | Followed; the final response is cached under the URL the client asked for (`--no-follow-redirects` passes them back). |
-| Origin status other than `200` | Relayed, not cached. |
-| Origin fails or answers `5xx`, an expired copy is inside `--stale-if-error` | The expired copy is served: `X-Cache: HIT`, `Cache-Status: ...; fwd=stale`. |
-| Origin sends `no-store`, `no-cache` or `private` | Relayed, not cached. |
-| Origin sends `s-maxage` or `max-age` | Cached for that long (`s-maxage` wins; `0` means do not cache). |
-| Origin sends `Set-Cookie`, or `Vary` on anything but `Accept-Encoding` | Relayed, not cached. |
-| Body larger than `--max-body-bytes` | Relayed, not cached. |
-| Otherwise | Cached for `--ttl` seconds. |
-
-The cache key is the request path plus its query string, exactly as the client sent them, so
-`/products?page=1` and `/products?page=2` are separate entries.
+| `GET`/`HEAD`, stored copy fresh | `HIT`, with `Age`. A matching `If-None-Match`/`If-Modified-Since` gets `304`. |
+| `GET`, stored copy expired but has an `ETag` or `Last-Modified` | Revalidated with the origin; a `304` reuses the stored body (`HIT`). |
+| `GET`, nothing usable stored | `MISS`: fetched, and stored if the response allows it. |
+| `POST`, `PUT`, `PATCH`, `DELETE`, ... | `BYPASS`, body streamed; a successful response invalidates the URL. |
+| `Authorization`, `Cookie`, `no-store`, `Range`, `If-Match`... or a GET body | `BYPASS`. |
+| Response is not `200`, or is `no-store`, `private`, sets a cookie or varies on a request header | Relayed, not stored. |
+| Response bigger than `--max-body-bytes` | Streamed, not stored. |
+| Origin down, slow or `5xx`, with `--stale-if-error` | An expired copy is served if the origin allowed it (`HIT`, `fwd=stale`). |
 
 `X-Cache` stays a simple `HIT`, `MISS` or `BYPASS`. `Cache-Status` carries the detail:
 
@@ -184,11 +205,11 @@ The cache key is the request path plus its query string, exactly as the client s
 | `caching-proxy; hit; ttl=240` | Served from the cache, fresh for another 240 seconds. |
 | `caching-proxy; fwd=miss; stored` | Not cached yet; fetched and stored. |
 | `caching-proxy; fwd=miss; stored; collapsed` | Shared another request's in-flight fetch. |
-| `caching-proxy; fwd=miss` | Fetched, but the response may not be cached. |
-| `caching-proxy; fwd=request; stored` | The client asked for a fresh copy (`no-cache`). |
-| `caching-proxy; fwd=method` | Not a `GET` or `HEAD`. |
-| `caching-proxy; fwd=bypass` | Carried credentials or `no-store`, so the cache was skipped. |
+| `caching-proxy; hit; fwd=stale; fwd-status=304; ttl=120; stored` | Expired, revalidated with the origin, stored body reused. |
+| `caching-proxy; fwd=request; stored` | The client asked for a fresh copy (`no-cache`, `max-age`). |
+| `caching-proxy; fwd=method` / `fwd=bypass` | Not cacheable: another method, or credentials, a range or `no-store`. |
 | `caching-proxy; hit; fwd=stale; ttl=0` | The origin failed, so an expired copy was served. |
+| `caching-proxy; detail=only-if-cached` | The client accepted only a cached copy and there was none (`504`). |
 
 ## roadmap.sh requirements
 
@@ -198,89 +219,71 @@ against a real proxy and origin:
 | Requirement | How it is met |
 | --- | --- |
 | `caching-proxy --port <number> --origin <url>` starts the server | The `caching-proxy` command, installed with `pip install .`. |
-| Requests are forwarded to the origin and returned with headers | Every method and header is relayed, minus hop-by-hop headers. |
+| Requests are forwarded to the origin and returned with headers | Every method and header is relayed, minus hop-by-hop headers; redirects are followed. |
 | `X-Cache: MISS` from the origin, `X-Cache: HIT` from the cache | Set on every response. |
-| A repeated request is answered from the cache | LRU cache keyed on path and query. |
+| A repeated request is answered from the cache | LRU cache keyed on path, query and accepted encoding. |
 | `caching-proxy --clear-cache` clears the cache | Empties a running proxy and the cache file. |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    C[Client] -->|HTTP| H[handle_proxy]
+    C[Client] --> MW[request ID, metrics<br/>and tracing middleware] --> H[handle_proxy]
     H --> R{Cacheable<br/>request?}
-    R -->|no: other method,<br/>credentials, no-store| F[Forward to origin] --> B[X-Cache: BYPASS]
-    R -->|yes| L{Fresh entry<br/>in cache?}
+    R -->|no| F[Stream to and from origin] --> B[X-Cache: BYPASS]
+    F -->|2xx/3xx write| INV[Invalidate URL]
+    R -->|yes| L{Fresh entry?}
     L -->|yes| HIT[X-Cache: HIT]
-    L -->|no| S[Shared fetch<br/>one per URL]
-    S --> O[(Origin)]
-    S -->|response rules allow| M[ResponseCache<br/>LRU + TTL]
+    L -->|expired, has validators| RV[Revalidate: 304 reuses body]
+    L -->|no| S[Shared fetch<br/>one per key]
+    RV --> O[(Origin)]
+    S --> O
+    S -->|storable| M[ResponseCache<br/>LRU, TTL, byte limit]
+    S -->|too large| ST[Stream, don't store]
     S --> MISS[X-Cache: MISS]
-    M <-->|load on start,<br/>save periodically and on exit| J[(cache_data.json)]
+    M <-->|load on start,<br/>save in the background| J[(cache_data.json)]
 ```
 
 | Module | Responsibility |
 | --- | --- |
 | [`config.py`](caching_proxy/config.py) | `ProxyConfig`, a frozen dataclass that validates every setting. |
-| [`cache.py`](caching_proxy/cache.py) | `ResponseCache`: an `OrderedDict`-backed LRU with per-entry expiry, statistics and dirty tracking. |
-| [`storage.py`](caching_proxy/storage.py) | `JsonFileStore`: versioned, base64-encoded JSON written atomically through a temporary file. |
-| [`headers.py`](caching_proxy/headers.py) | Pure functions for hop-by-hop filtering, `Cache-Control` parsing, cacheability, conditional requests and `Cache-Status`. |
-| [`metrics.py`](caching_proxy/metrics.py) | Renders the statistics in Prometheus text format. |
-| [`server.py`](caching_proxy/server.py) | The aiohttp application: forwarding, request coalescing, lifecycle and admin endpoints. |
-| [`cli.py`](caching_proxy/cli.py) | The `caching-proxy` command and its environment variable defaults. |
-| [`client.py`](caching_proxy/client.py) | The `caching-proxy-client` demo and load tool. |
+| [`cache.py`](caching_proxy/cache.py) | `ResponseCache`: LRU with per-entry expiry, entry and byte limits, generations for safe invalidation, encoding variants. |
+| [`headers.py`](caching_proxy/headers.py) | Pure HTTP rules: hop-by-hop filtering, `Cache-Control` parsing, freshness and age, cacheability, conditional requests, `Cache-Status`. |
+| [`server.py`](caching_proxy/server.py) | The aiohttp application: forwarding, streaming, coalescing, revalidation, invalidation, lifecycle and admin endpoints. |
+| [`storage.py`](caching_proxy/storage.py) | `JsonFileStore`: versioned, base64-encoded JSON written atomically. |
+| [`metrics.py`](caching_proxy/metrics.py) | Counters and histograms in Prometheus text format, with no dependency. |
+| [`logs.py`](caching_proxy/logs.py), [`redaction.py`](caching_proxy/redaction.py) | Request IDs, JSON logs and query-string redaction. |
+| [`tracing.py`](caching_proxy/tracing.py) | Optional OpenTelemetry spans and context propagation. |
+| [`cli.py`](caching_proxy/cli.py), [`client.py`](caching_proxy/client.py) | The `caching-proxy` and `caching-proxy-client` commands. |
 
-### Request coalescing
+The reasoning behind the main choices is in [docs/adr](docs/adr): why the cache is process-local,
+how coalescing works, and why encodings are relayed untouched.
 
-Without coalescing, a popular URL expiring under load sends every waiting client to the origin at
-once (a "cache stampede"). Here the first miss starts one background fetch and later misses for the
-same URL wait for it:
+## Observability
 
-```mermaid
-sequenceDiagram
-    participant A as Client A
-    participant B as Client B
-    participant P as Proxy
-    participant O as Origin
-    A->>P: GET /products
-    P->>O: GET /products (shared task)
-    B->>P: GET /products
-    Note over P: B joins A's in-flight fetch
-    O-->>P: 200 OK
-    P-->>A: 200, X-Cache: MISS
-    P-->>B: 200, X-Cache: MISS
-```
+- **Metrics** at `/__proxy/metrics`: `request_duration_seconds` and
+  `upstream_request_duration_seconds` histograms, `responses_total` by cache result and status
+  class, `response_bytes_total` and `upstream_response_bytes_total`, upstream timeouts and errors,
+  plus every cache counter (hits, misses, evictions, invalidations, revalidations, stale hits,
+  coalesced requests, persistence failures) and gauges for entries and bytes. Labels only take
+  values from small fixed sets, never paths or client addresses.
+- **Dashboard and alerts** in [`deploy/`](deploy): a Grafana dashboard and Prometheus rules for
+  origin errors, a low hit ratio, failing persistence and a full cache.
+- **Logs**: one access line per request with the cache result and duration, in text or JSON
+  (`--log-format json`), every line tagged with the request ID. Query-string values are always
+  redacted.
+- **Request IDs**: the client's `X-Request-ID` if it is safe, otherwise a new one, returned to the
+  client and forwarded to the origin.
+- **Tracing**: with `--otel`, a server span per request and a client span per origin call, with
+  `traceparent` propagated both ways.
 
-The shared fetch runs as its own task behind `asyncio.shield`, so one client disconnecting does not
-cancel it for the others. If the response turns out not to be shareable (for example it sets a
-cookie), each waiting client fetches its own copy.
+## Limitations
 
-### Design decisions
-
-- **One event loop, no locks.** Every cache operation is synchronous and runs on the loop, so no two
-  coroutines can interleave inside it. That keeps the cache a plain `OrderedDict`.
-- **Persistence off the hot path.** The first version rewrote the whole file on every request. Now a
-  background task saves every `--flush-interval` seconds, and on shutdown, only when something
-  changed. File I/O runs in a worker thread so it never blocks requests.
-- **Atomic writes.** Data goes to a temporary file that replaces the real one with `os.replace`, so
-  a crash leaves the previous cache intact rather than a truncated file. A corrupt or old-format
-  file is logged and ignored instead of stopping start-up.
-- **Bytes, not text.** Bodies are stored as bytes (base64 in the file). Decoding them as text, as
-  the first version did, corrupted images and other binary responses.
-- **Decompress once.** aiohttp decompresses origin responses, so the proxy drops
-  `Content-Encoding` and `Content-Length` and lets the server recompute the length. Forwarding the
-  original `Content-Encoding: gzip` with an already-decoded body breaks clients.
-- **Safe defaults.** It binds to `127.0.0.1` unless told otherwise, verifies TLS, never caches
-  credentialed requests, and runs as a non-root user in Docker.
-
-### Limitations
-
-- Responses are buffered in full before being relayed, so it is not suited to streaming or very
-  large downloads (they are still relayed, just not streamed).
-- The cache is local to one process. Several instances would each keep their own; a shared store
-  such as Redis would be the next step.
-- Expired entries are refetched from the origin rather than revalidated with `ETag` or
-  `Last-Modified` (clients' own conditional requests are supported).
+- Byte ranges are forwarded to the origin rather than served from the cache.
+- The cache lives in one process. Several instances each keep their own, and an invalidation
+  reaches only the instance that saw the write.
+- Responses that vary on request headers other than `Accept-Encoding` are not cached.
+- `min-fresh` and `max-stale` request directives are ignored.
 - WebSocket upgrades are not proxied.
 
 ## Development
@@ -289,24 +292,27 @@ cookie), each waiting client fetches its own copy.
 make install     # editable install with dev tools, plus pre-commit hooks
 make check       # ruff, mypy --strict and pytest, the same as CI
 make coverage    # tests with an HTML coverage report
+make bench       # the benchmark, against a local origin
 make run         # start the proxy against https://dummyjson.com
 ```
 
-The tests in [`tests/`](tests) are split into fast unit tests for the cache, storage, header rules,
-config and CLI, and end-to-end tests that start a real origin server and a real proxy in front of
-it, covering hits and misses, expiry, eviction, coalescing, compression, binary bodies, failures and
-persistence across restarts.
+The suite has more than 340 tests: unit tests for the cache, header rules, storage, metrics,
+logging, tracing, config and CLI, and end-to-end tests that run a real origin and a real proxy,
+covering isolation, invalidation races, revalidation, streaming, failures, persistence and the
+roadmap.sh requirements.
 
 ```text
 caching_proxy/      the package
 tests/              unit and end-to-end tests
+bench/              the benchmark and its test origin
+deploy/             Prometheus, Grafana and Docker Compose
+docs/               cache semantics, decision records, benchmark results
 proxy_server.py     backwards-compatible entry point for the server
 proxy_client.py     backwards-compatible entry point for the client
-Dockerfile          multi-stage, non-root image
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and [CHANGELOG.md](CHANGELOG.md) for what
-changed between versions.
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and
+[CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
