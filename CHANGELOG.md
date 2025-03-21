@@ -6,7 +6,62 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
-## [1.1.0] - 2026-12-20
+## [2.0.0] - 2025-03-21
+
+A hardening release that makes the proxy safe to run as a shared cache, follows RFC 9111 more
+closely, bounds memory, and adds full observability. The roadmap.sh interface is unchanged:
+`caching-proxy --port <number> --origin <url>`, `X-Cache: HIT/MISS` and `--clear-cache` behave
+as before.
+
+### Added
+
+- Successful `POST`, `PUT`, `PATCH` and `DELETE` responses invalidate the URL and its `Location`,
+  and a generation check stops in-flight fetches from storing data the write made stale.
+- Revalidation of expired entries with `If-None-Match` / `If-Modified-Since`; a `304` reuses the
+  stored body and merges the new headers.
+- Freshness from `s-maxage`, `max-age`, `Expires` and `Date`, and `Age` that includes upstream age.
+- Client `max-age` and `only-if-cached` request directives (`504` when nothing is cached).
+- `--max-cache-bytes` limit on total cached memory, alongside `--max-entries`.
+- Responses larger than `--max-body-bytes` are streamed instead of buffered.
+- `--upstream-connections` cap on concurrent origin connections.
+- `--admin-token` bearer token for every admin endpoint except health.
+- Request IDs (`X-Request-ID`) passed to the origin and back, and `--log-format json`.
+- Prometheus histograms for request and origin latency, response and origin byte counters,
+  responses by cache result and status class, timeouts, revalidations and persistence failures.
+- Optional OpenTelemetry tracing with `--otel` and the `otel` extra.
+- One cache entry per accepted encoding, so compressed and plain clients are both served.
+- Docker Compose stack with Prometheus, alert rules and a Grafana dashboard.
+- A benchmark with its own test origin, and measured results in `docs/benchmarks.md`.
+- `docs/cache-semantics.md`, architecture decision records and a security policy.
+
+### Changed
+
+- **Breaking:** `--ignore-cache-control` only replaces freshness; `no-store`, `private`,
+  `Set-Cookie` and `Vary` are always respected.
+- **Breaking:** response bodies and `Content-Encoding` are relayed untouched instead of being
+  decompressed.
+- **Breaking:** `--upstream-timeout` limits connecting and each wait for data, not the whole
+  response, so long downloads can finish.
+- **Breaking:** `DELETE /__proxy/cache?prefix=` matches whole path segments, so `/api` no longer
+  removes `/apiary`.
+- **Breaking:** the `caching_proxy_info` metric carries only a `version` label.
+- Range requests, `If-Match`, `If-Unmodified-Since` and GET requests with a body bypass the cache.
+- Admin responses send `Cache-Control: no-store`, and unknown admin paths return `404`.
+- The Docker health check follows a custom port and admin prefix.
+
+### Fixed
+
+- Cookies set by the origin were kept in the upstream session and sent with later users'
+  requests; the session now keeps no cookies.
+- A refresh that came back uncacheable left the old entry in place; it is now removed.
+- Background saves and the shutdown save could run at the same time; saves are now serialised.
+
+### Security
+
+- Query-string values are redacted from access logs and error messages.
+- An origin URL with credentials, a query or a fragment is rejected at start-up.
+
+## [1.1.0] - 2024-12-13
 
 New features that extend the proxy without changing what the roadmap.sh brief asks for: the
 command line, forwarding and the `X-Cache` header behave as before.
@@ -32,7 +87,7 @@ command line, forwarding and the `X-Cache` header behave as before.
   the client away.
 - `--clear-cache` now also empties a proxy that is already running, not just the cache file.
 
-## [1.0.0] - 2026-12-19
+## [1.0.0] - 2024-11-13
 
 A rewrite of the original script into a tested, installable package. The original
 `proxy_server.py` and `proxy_client.py` commands still work.
@@ -65,7 +120,7 @@ A rewrite of the original script into a tested, installable package. The origina
 
 - Runtime artifacts (`proxy_server.log`, `cache_data.json`, a `.pyc` file) from version control.
 
-## [0.1.0] - 2024-09-12
+## [0.1.0] - 2024-09-25
 
 - First version: an aiohttp proxy that cached `200` responses by path in a JSON file, and a
   client that requested six fixed endpoints.
