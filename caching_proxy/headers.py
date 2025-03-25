@@ -330,6 +330,38 @@ def _opaque_tag(tag: str) -> str:
     return tag[2:] if tag.startswith("W/") else tag
 
 
+def parse_entity_tags(value: str) -> list[str]:
+    """Split an ``If-None-Match`` list into entity tags, each without its weak marker.
+
+    A quoted tag may contain commas (``"a,b"`` is one valid tag), so the list
+    is read tag by tag rather than split on commas. Unquoted values, which
+    some servers send, are accepted as they are.
+
+    >>> parse_entity_tags('"v1", W/"a,b" ,"v2"')
+    ['"v1"', '"a,b"', '"v2"']
+    """
+    tags: list[str] = []
+    i, length = 0, len(value)
+    while i < length:
+        while i < length and value[i] in " \t,":
+            i += 1
+        if i >= length:
+            break
+        start = i
+        if value.startswith("W/", i):
+            i += 2
+        if i < length and value[i] == '"':
+            end = value.find('"', i + 1)
+            i = length if end == -1 else end + 1
+        else:
+            while i < length and value[i] != ",":
+                i += 1
+        tag = _opaque_tag(value[start:i])
+        if tag:
+            tags.append(tag)
+    return tags
+
+
 def _parse_http_date(value: str) -> datetime | None:
     try:
         parsed = parsedate_to_datetime(value)
@@ -351,13 +383,14 @@ def is_not_modified(request_headers: Headers, response_headers: Headers) -> bool
 
     if_none_match = get_header(request_pairs, "if-none-match")
     if if_none_match is not None:
+        # "*" asks whether any current representation exists. The caller only
+        # asks about a 200 response, so it matches with or without an ETag.
+        if if_none_match.strip() == "*":
+            return True
         etag = get_header(response_pairs, "etag")
         if etag is None:
             return False
-        if if_none_match.strip() == "*":
-            return True
-        wanted = {_opaque_tag(tag) for tag in if_none_match.split(",") if tag.strip()}
-        return _opaque_tag(etag) in wanted
+        return _opaque_tag(etag) in parse_entity_tags(if_none_match)
 
     if_modified_since = get_header(request_pairs, "if-modified-since")
     last_modified = get_header(response_pairs, "last-modified")

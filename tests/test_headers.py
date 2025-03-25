@@ -10,6 +10,7 @@ from caching_proxy.headers import (
     merge_not_modified,
     normalise_accept_encoding,
     parse_cache_control,
+    parse_entity_tags,
     request_allows_cache,
     request_wants_fresh,
     response_freshness,
@@ -206,9 +207,55 @@ def test_is_not_modified(request_headers: list[tuple[str, str]], expected: bool)
     assert is_not_modified(request_headers, VALIDATORS) is expected
 
 
-def test_is_not_modified_needs_a_validator_on_the_response() -> None:
-    assert is_not_modified([("If-None-Match", "*")], []) is False
+def test_if_modified_since_needs_last_modified_on_the_response() -> None:
     assert is_not_modified([("If-Modified-Since", LAST_MODIFIED)], []) is False
+
+
+def test_if_none_match_wildcard_matches_a_response_without_an_etag() -> None:
+    # "*" means "any current representation", which a 200 response is.
+    assert is_not_modified([("If-None-Match", "*")], []) is True
+    assert is_not_modified([("If-None-Match", " * ")], [("Content-Type", "text/plain")]) is True
+
+
+def test_if_none_match_needs_an_etag_for_a_specific_tag() -> None:
+    assert is_not_modified([("If-None-Match", '"v1"')], [("Last-Modified", LAST_MODIFIED)]) is False
+
+
+@pytest.mark.parametrize(
+    ("if_none_match", "etag", "expected"),
+    [
+        # A comma inside a quoted tag is part of the tag.
+        ('"a,b"', '"a,b"', True),
+        ('"x", "a,b"', '"a,b"', True),
+        ('"a,b"', '"a"', False),
+        ('"a,b"', '"b"', False),
+        # Weak comparison on both sides.
+        ('W/"v1"', '"v1"', True),
+        ('"v1"', 'W/"v1"', True),
+        ('W/"a,b", W/"c"', 'W/"c"', True),
+        # Extra spaces and empty list members are tolerated.
+        (' ,  "v1" ,, ', '"v1"', True),
+        # Unquoted tags from non-conforming clients still compare.
+        ("v1, v2", "v2", True),
+    ],
+)
+def test_if_none_match_lists(if_none_match: str, etag: str, expected: bool) -> None:
+    assert is_not_modified([("If-None-Match", if_none_match)], [("ETag", etag)]) is expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ('"v1"', ['"v1"']),
+        ('"v1", W/"v2"', ['"v1"', '"v2"']),
+        ('"a,b","c"', ['"a,b"', '"c"']),
+        ('"unterminated', ['"unterminated']),
+        ("", []),
+        (" , ", []),
+    ],
+)
+def test_parse_entity_tags(value: str, expected: list[str]) -> None:
+    assert parse_entity_tags(value) == expected
 
 
 @pytest.mark.parametrize(
