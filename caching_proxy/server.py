@@ -421,6 +421,14 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
     # request that sends one is forwarded with it rather than cached without it.
     cacheable = request_allows_cache(method, client_headers) and not request.body_exists
     wants_fresh = cacheable and request_wants_fresh(client_headers)
+    # Read before anything can reach the origin: only-if-cached forbids
+    # forwarding even for requests the cache would otherwise pass through.
+    directives = parse_cache_control(get_header(client_headers, "cache-control"))
+    if directives.only_if_cached and not cacheable:
+        # RFC 9111 5.2.1.7: a request that may not use the shared cache
+        # (credentials, a range, a body, another method) has no stored
+        # response to accept, so the answer is 504 without contacting the origin.
+        return _only_if_cached_miss()
 
     try:
         if not cacheable:
@@ -444,7 +452,6 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
                 request, OpenStream(response), "BYPASS", format_cache_status(fwd=reason)
             )
 
-        directives = parse_cache_control(get_header(client_headers, "cache-control"))
         if not wants_fresh:
             stored = state.cache.peek(key)
             cached = state.cache.get(key, max_age=directives.max_age)
@@ -459,12 +466,7 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
 
         if directives.only_if_cached:
             # RFC 9111 5.2.1.7: answer from the cache or with 504, never forward.
-            return _error(
-                504,
-                "Only a cached response was acceptable and none is available.",
-                cache_status="MISS",
-                detail=format_cache_status(detail="only-if-cached"),
-            )
+            return _only_if_cached_miss()
 
         # The client's own validators are evaluated here, not by the origin,
         # so the shared fetch always brings back a full, cacheable response.
@@ -519,6 +521,15 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
         if stale is not None:
             return stale
     return _error(status, message)
+
+
+def _only_if_cached_miss() -> web.Response:
+    return _error(
+        504,
+        "Only a cached response was acceptable and none is available.",
+        cache_status="MISS",
+        detail=format_cache_status(detail="only-if-cached"),
+    )
 
 
 def _serve_stale(

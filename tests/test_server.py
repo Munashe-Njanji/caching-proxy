@@ -626,6 +626,46 @@ async def test_only_if_cached(proxy: TestClient, origin: Origin) -> None:
     assert origin.calls["/products"] == 1
 
 
+@pytest.mark.parametrize(
+    ("method", "headers", "data"),
+    [
+        ("GET", {"Authorization": "Bearer secret"}, None),
+        ("GET", {"Cookie": "session=abc"}, None),
+        ("GET", {"Range": "bytes=0-10"}, None),
+        ("GET", {"If-Match": '"v1"'}, None),
+        ("GET", {"Cache-Control": "no-store, only-if-cached"}, None),
+        ("GET", {}, b"a body"),
+        ("POST", {}, b"a body"),
+    ],
+)
+async def test_only_if_cached_never_reaches_the_origin_for_uncacheable_requests(
+    proxy: TestClient,
+    origin: Origin,
+    method: str,
+    headers: dict[str, str],
+    data: bytes | None,
+) -> None:
+    await proxy.get("/echo")  # warm whatever could be cached for the URL
+    calls_before = origin.calls["/echo"]
+    merged = {"Cache-Control": "only-if-cached", **headers}
+    if "only-if-cached" not in merged["Cache-Control"]:
+        merged["Cache-Control"] += ", only-if-cached"
+
+    response = await proxy.request(method, "/echo", headers=merged, data=data)
+
+    assert response.status == 504
+    assert response.headers["Cache-Status"] == "caching-proxy; detail=only-if-cached"
+    assert origin.calls["/echo"] == calls_before
+
+
+async def test_only_if_cached_with_no_cache_is_a_miss(proxy: TestClient, origin: Origin) -> None:
+    await proxy.get("/products")
+    response = await proxy.get("/products", headers={"Cache-Control": "no-cache, only-if-cached"})
+
+    assert response.status == 504
+    assert origin.calls["/products"] == 1
+
+
 # Pass-through behaviour ------------------------------------------------------
 
 
