@@ -42,7 +42,7 @@ simultaneous requests for one uncached URL reached the origin once.
   `s-maxage`, `max-age`, `Expires`, `Date` and upstream `Age` all count.
 - Expired entries are **revalidated** with `ETag` / `Last-Modified`; a `304` reuses the stored body.
 - `304 Not Modified` for clients that already hold the current version.
-- Client directives `no-cache`, `no-store`, `max-age` and `only-if-cached`.
+- Client directives `no-cache`, `no-store`, `max-age`, `min-fresh` and `only-if-cached`.
 - Optional **stale-if-error**, which respects `must-revalidate` and `proxy-revalidate`.
 
 **Correct and safe as a shared cache**
@@ -283,7 +283,7 @@ how coalescing works, and why encodings are relayed untouched.
 - The cache lives in one process. Several instances each keep their own, and an invalidation
   reaches only the instance that saw the write.
 - Responses that vary on request headers other than `Accept-Encoding` are not cached.
-- `min-fresh` and `max-stale` request directives are ignored.
+- The `max-stale` request directive is ignored, which errs on the side of fresher responses.
 - WebSocket upgrades are not proxied.
 
 ## Development

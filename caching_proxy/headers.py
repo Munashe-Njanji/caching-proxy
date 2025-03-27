@@ -127,6 +127,8 @@ class CacheControl:
     private: bool = False
     max_age: int | None = None
     s_maxage: int | None = None
+    #: Request only: the client wants at least this many seconds of freshness left.
+    min_fresh: int | None = None
     must_revalidate: bool = False
     proxy_revalidate: bool = False
     only_if_cached: bool = False
@@ -147,6 +149,7 @@ def parse_cache_control(value: str | None) -> CacheControl:
     flags: set[str] = set()
     max_age: int | None = None
     s_maxage: int | None = None
+    min_fresh: int | None = None
     for part in value.split(","):
         directive, _, argument = part.strip().partition("=")
         directive = directive.lower()
@@ -154,6 +157,8 @@ def parse_cache_control(value: str | None) -> CacheControl:
             max_age = _parse_seconds(argument)
         elif directive == "s-maxage":
             s_maxage = _parse_seconds(argument)
+        elif directive == "min-fresh":
+            min_fresh = _parse_seconds(argument)
         elif directive:
             flags.add(directive)
     return CacheControl(
@@ -162,6 +167,7 @@ def parse_cache_control(value: str | None) -> CacheControl:
         private="private" in flags,
         max_age=max_age,
         s_maxage=s_maxage,
+        min_fresh=min_fresh,
         must_revalidate="must-revalidate" in flags,
         proxy_revalidate="proxy-revalidate" in flags,
         only_if_cached="only-if-cached" in flags,

@@ -217,13 +217,17 @@ class ResponseCache:
         """Return what is stored under ``key``, fresh or not, without touching stats or order."""
         return self._entries.get(key)
 
-    def get(self, key: str, *, max_age: float | None = None) -> CachedResponse | None:
+    def get(
+        self, key: str, *, max_age: float | None = None, min_fresh: float | None = None
+    ) -> CachedResponse | None:
         """Return the fresh response stored under ``key`` and mark it as recently used.
 
         A stale entry counts as a miss. It is kept for :meth:`get_stale` while
         it is inside the stale window, and removed after that. ``max_age`` is
         the client's ``Cache-Control: max-age``: a fresh entry older than that
-        is a miss for this request but stays stored.
+        is a miss for this request but stays stored. ``min_fresh`` is the
+        client's ``Cache-Control: min-fresh``: an entry that will stay fresh
+        for less than that is likewise a miss for this request only.
         """
         entry = self._entries.get(key)
         if entry is None:
@@ -238,6 +242,9 @@ class ResponseCache:
                 self.stats.expirations += 1
             return None
         if max_age is not None and entry.age(now) > max_age:
+            self.stats.misses += 1
+            return None
+        if min_fresh is not None and entry.expires_at - now < min_fresh:
             self.stats.misses += 1
             return None
         self._entries.move_to_end(key)

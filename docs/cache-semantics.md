@@ -33,10 +33,12 @@ Every encoding variant of a URL is invalidated together.
 | `GET` with a body | Forwarded with the body. A body is not part of the key, so caching would mix different requests. | `BYPASS` |
 | `Cache-Control: no-cache` or `Pragma: no-cache` | The stored response is not used without the origin's confirmation: the proxy revalidates it (or fetches it). | `HIT` after a 304, else `MISS` |
 | `Cache-Control: max-age=N` | A stored response older than N seconds is not used for this request; it stays stored for others. | `MISS` |
-| `Cache-Control: only-if-cached` | Answered from the cache, or with `504` without contacting the origin (RFC 9111 5.2.1.7). | `HIT` / `MISS` |
+| `Cache-Control: min-fresh=N` | A stored response with less than N seconds of freshness left is not used for this request; the proxy fetches a new one. | `MISS` |
+| `Cache-Control: only-if-cached` | Answered from the cache, or with `504` without contacting the origin (RFC 9111 5.2.1.7). This is checked before anything else, so a request that could never use the cache (credentials, a range, a body, another method) also gets `504`. | `HIT` / `MISS` |
 | `If-None-Match`, `If-Modified-Since` | Evaluated by the proxy against the stored (or just fetched) response: a match gets `304 Not Modified` with no body. These headers are not forwarded on cacheable requests, so the cache always receives a full response. | `HIT` / `MISS` |
 
-**Not supported:** `min-fresh` and `max-stale` request directives are ignored.
+**Not supported:** `max-stale` is ignored. That is the safe direction: it would only allow the
+proxy to serve something older than it otherwise would.
 
 ## Responses
 
@@ -131,7 +133,8 @@ upstream session keeps no cookies of its own.
 
 - Serving byte ranges (`206 Partial Content`) from stored responses: range requests bypass the
   cache.
-- `min-fresh` and `max-stale` request directives.
+- The `max-stale` request directive, which is ignored (stale responses are only served under
+  `--stale-if-error`).
 - Varying on request headers other than `Accept-Encoding`: such responses are not stored.
 - A cache shared between processes or machines: each process has its own (see
   [ADR 0001](adr/0001-process-local-cache.md)).

@@ -70,6 +70,8 @@ def test_get_header_is_case_insensitive_and_joins_repeats() -> None:
         ("public, max-age=60", CacheControl(max_age=60)),
         ("Private, MAX-AGE=10, s-maxage=30", CacheControl(private=True, max_age=10, s_maxage=30)),
         ('max-age="15"', CacheControl(max_age=15)),
+        ("min-fresh=30, max-stale", CacheControl(min_fresh=30)),
+        ("min-fresh=-1", CacheControl()),
         ("max-age=-1, no-cache", CacheControl(no_cache=True)),
         ("max-age=abc", CacheControl()),
     ],

@@ -69,6 +69,19 @@ def test_client_max_age_turns_old_hits_into_misses(cache: ResponseCache, clock: 
     assert "/a" in cache  # still stored for other clients
 
 
+def test_client_min_fresh_skips_entries_about_to_expire(
+    cache: ResponseCache, clock: FakeClock
+) -> None:
+    cache.store("/a", status=200, headers=(), body=b"a", ttl=60)
+    clock.advance(50)  # 10 seconds of freshness left
+
+    assert cache.get("/a", min_fresh=5) is not None
+    assert cache.get("/a", min_fresh=10) is not None
+    assert cache.get("/a", min_fresh=11) is None
+    assert "/a" in cache  # still stored for clients that ask less
+    assert cache.stats.misses == 1
+
+
 def test_entries_expire_after_their_ttl(cache: ResponseCache, clock: FakeClock) -> None:
     put(cache, "/short", ttl=5)
     put(cache, "/default")

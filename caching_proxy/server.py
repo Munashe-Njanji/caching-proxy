@@ -454,13 +454,16 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
 
         if not wants_fresh:
             stored = state.cache.peek(key)
-            cached = state.cache.get(key, max_age=directives.max_age)
+            cached = state.cache.get(
+                key, max_age=directives.max_age, min_fresh=directives.min_fresh
+            )
             if cached is not None:
                 now = state.cache.clock()
                 logger.info("HIT %s %s", method, redact_target(target))
                 detail = format_cache_status(hit=True, ttl=cached.ttl_remaining(now))
                 return _answer(state, cached, client_headers, "HIT", detail, cached.age(now))
-            # A fresh entry the client found too old (max-age) is a refresh it asked for.
+            # A fresh entry the client found too old (max-age) or too close to
+            # expiring (min-fresh) is a refresh it asked for.
             now = state.cache.clock()
             wants_fresh = stored is not None and stored.is_fresh(now)
 

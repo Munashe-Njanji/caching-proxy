@@ -614,6 +614,37 @@ async def test_client_max_age_rejects_entries_that_are_too_old(
     assert origin.calls["/products"] == 2
 
 
+async def test_client_min_fresh_refreshes_entries_about_to_expire(
+    proxy: TestClient, origin: Origin, clock: FakeClock
+) -> None:
+    await proxy.get("/products")  # fresh for the default 300 seconds
+    clock.advance(290)
+
+    enough = await proxy.get("/products", headers={"Cache-Control": "min-fresh=5"})
+    too_little = await proxy.get("/products", headers={"Cache-Control": "min-fresh=60"})
+    refreshed = await proxy.get("/products", headers={"Cache-Control": "min-fresh=60"})
+
+    assert enough.headers["X-Cache"] == "HIT"
+    assert too_little.headers["X-Cache"] == "MISS"
+    assert too_little.headers["Cache-Status"].startswith("caching-proxy; fwd=request")
+    # The refresh replaced the entry, so it now has plenty of freshness left.
+    assert refreshed.headers["X-Cache"] == "HIT"
+    assert origin.calls["/products"] == 2
+
+
+async def test_min_fresh_with_only_if_cached_does_not_contact_the_origin(
+    proxy: TestClient, origin: Origin, clock: FakeClock
+) -> None:
+    await proxy.get("/products")
+    clock.advance(290)
+    response = await proxy.get(
+        "/products", headers={"Cache-Control": "min-fresh=60, only-if-cached"}
+    )
+
+    assert response.status == 504
+    assert origin.calls["/products"] == 1
+
+
 async def test_only_if_cached(proxy: TestClient, origin: Origin) -> None:
     missing = await proxy.get("/products", headers={"Cache-Control": "only-if-cached"})
     await proxy.get("/products")
