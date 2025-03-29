@@ -697,6 +697,31 @@ async def test_only_if_cached_with_no_cache_is_a_miss(proxy: TestClient, origin:
     assert origin.calls["/products"] == 1
 
 
+async def test_clients_refusing_identity_bypass_the_cache_with_their_own_preference(
+    proxy: TestClient, origin: Origin
+) -> None:
+    preference = "gzip, identity;q=0"
+    for _ in range(2):
+        response = await proxy.get("/products", headers={"Accept-Encoding": preference})
+        assert response.headers["X-Cache"] == "BYPASS"
+    seen = await proxy.get("/headers", headers={"Accept-Encoding": preference})
+
+    assert origin.calls["/products"] == 2
+    assert (await seen.json())["Accept-Encoding"] == preference
+
+
+async def test_wildcard_refusal_without_identity_also_bypasses(
+    proxy: TestClient, origin: Origin
+) -> None:
+    refused = await proxy.get("/products", headers={"Accept-Encoding": "*;q=0"})
+    allowed = await proxy.get("/products", headers={"Accept-Encoding": "*;q=0, identity"})
+    again = await proxy.get("/products", headers={"Accept-Encoding": "identity"})
+
+    assert refused.headers["X-Cache"] == "BYPASS"
+    assert allowed.headers["X-Cache"] == "MISS"
+    assert again.headers["X-Cache"] == "HIT"  # same identity variant
+
+
 # Pass-through behaviour ------------------------------------------------------
 
 

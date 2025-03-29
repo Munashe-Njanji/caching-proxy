@@ -40,6 +40,7 @@ from caching_proxy.cache import (
 from caching_proxy.config import ProxyConfig
 from caching_proxy.headers import (
     CONDITIONAL_REQUEST_HEADERS,
+    accepts_identity,
     filter_request_headers,
     filter_response_headers,
     format_cache_status,
@@ -414,12 +415,19 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
     method = request.method
     target = request.raw_path  # path and query string exactly as the client sent them
     client_headers = list(request.headers.items())
-    encoding = normalise_accept_encoding(request.headers.get("Accept-Encoding"))
+    accept_encoding = request.headers.get("Accept-Encoding")
+    encoding = normalise_accept_encoding(accept_encoding)
     key = variant_key(target, encoding)  # one entry per URL and accepted encodings
-    upstream_headers = _upstream_headers(request, encoding)
+    # A client that refuses the uncompressed form (identity;q=0) can't be
+    # described by a cache variant, which falls back to identity, so its
+    # request bypasses the cache with its own Accept-Encoding intact.
+    negotiable = accepts_identity(accept_encoding)
+    upstream_headers = _upstream_headers(request, encoding if negotiable else None)
     # A GET body has no defined meaning and is not part of the cache key, so a
     # request that sends one is forwarded with it rather than cached without it.
-    cacheable = request_allows_cache(method, client_headers) and not request.body_exists
+    cacheable = (
+        request_allows_cache(method, client_headers) and not request.body_exists and negotiable
+    )
     wants_fresh = cacheable and request_wants_fresh(client_headers)
     # Read before anything can reach the origin: only-if-cached forbids
     # forwarding even for requests the cache would otherwise pass through.
@@ -921,12 +929,13 @@ async def _stream_to_client(
     return response
 
 
-def _upstream_headers(request: web.Request, encoding: str) -> list[tuple[str, str]]:
+def _upstream_headers(request: web.Request, encoding: str | None) -> list[tuple[str, str]]:
     """The client's headers, cleaned for forwarding, plus standard proxy headers.
 
     ``Accept-Encoding`` is sent in its normalised form (``identity`` when the
     client accepts no compression), so what the origin returns always
-    matches the variant it is cached under.
+    matches the variant it is cached under. With ``encoding=None`` the
+    client's own ``Accept-Encoding`` is forwarded unchanged instead.
     """
     headers = [
         (name, value)
@@ -940,7 +949,12 @@ def _upstream_headers(request: web.Request, encoding: str) -> list[tuple[str, st
     headers.append(("X-Forwarded-Host", request.host))
     headers.append(("X-Forwarded-Proto", request.scheme))
     headers.append(("Via", f"{prior_via}, {VIA}" if prior_via else VIA))
-    headers.append(("Accept-Encoding", encoding or "identity"))
+    if encoding is not None:
+        headers.append(("Accept-Encoding", encoding or "identity"))
+    else:
+        headers.extend(
+            ("Accept-Encoding", value) for value in request.headers.getall("Accept-Encoding", [])
+        )
     headers = [(n, v) for n, v in headers if n.lower() != REQUEST_ID_HEADER.lower()]
     headers.append((REQUEST_ID_HEADER, request[REQUEST_ID_KEY]))
     return headers

@@ -69,6 +69,70 @@ def filter_response_headers(headers: Headers) -> list[tuple[str, str]]:
     return _filter(headers, _STRIPPED_RESPONSE)
 
 
+def _parse_quality(params: str) -> float | None:
+    """The ``q`` weight in ``;``-separated parameters: 1 if absent, None if invalid.
+
+    RFC 9110 12.4.2 allows 0 to 1 with up to three decimals. An element with
+    any other weight is malformed and is ignored rather than guessed at.
+    """
+    for param in params.split(";"):
+        name, _, raw = param.strip().partition("=")
+        if name.strip().lower() != "q":
+            continue
+        raw = raw.strip()
+        try:
+            quality = float(raw)
+        except ValueError:
+            return None
+        if not 0.0 <= quality <= 1.0 or len(raw.partition(".")[2]) > 3:
+            return None
+        return quality
+    return 1.0
+
+
+def _parse_accept_encoding(value: str) -> tuple[set[str], set[str], float | None]:
+    """The codings a client accepts, those it refuses, and the weight of ``*`` if given.
+
+    ``identity`` is a coding like any other here. When a coding is listed
+    more than once with conflicting weights, refusing it wins.
+    """
+    accepted: set[str] = set()
+    refused: set[str] = set()
+    wildcard: float | None = None
+    for part in value.split(","):
+        coding, _, params = part.strip().partition(";")
+        coding = coding.strip().lower()
+        if not coding:
+            continue
+        if coding == "x-gzip":
+            coding = "gzip"
+        quality = _parse_quality(params)
+        if quality is None:
+            continue
+        if coding == "*":
+            wildcard = quality if wildcard is None else min(wildcard, quality)
+        else:
+            (accepted if quality > 0 else refused).add(coding)
+    return accepted - refused, refused, wildcard
+
+
+def accepts_identity(value: str | None) -> bool:
+    """Whether a client accepts a response with no content coding (RFC 9110 12.5.3).
+
+    It does unless it sends ``identity;q=0``, or ``*;q=0`` without listing
+    ``identity`` itself.
+
+    >>> accepts_identity("gzip, identity;q=0"), accepts_identity("*;q=0, identity")
+    (False, True)
+    """
+    if value is None:
+        return True
+    accepted, refused, wildcard = _parse_accept_encoding(value)
+    if "identity" in refused:
+        return False
+    return "identity" in accepted or wildcard is None or wildcard > 0
+
+
 def normalise_accept_encoding(value: str | None) -> str:
     """Reduce an ``Accept-Encoding`` header to a canonical list of codings.
 
@@ -76,8 +140,10 @@ def normalise_accept_encoding(value: str | None) -> str:
     ``deflate;q=0.9, gzip``, ``*``). The cache stores one copy per distinct
     set of acceptable codings, so normalising keeps that number small:
     unknown codings are dropped, ``q=0`` refuses a coding, ``*`` accepts
-    every known coding not explicitly refused, and the result is sorted.
-    An empty string means only the uncompressed (identity) form is acceptable.
+    every known coding not explicitly refused, elements with a malformed
+    weight are ignored, and the result is sorted. An empty string means
+    only the uncompressed (identity) form is acceptable; whether identity
+    itself is acceptable is :func:`accepts_identity`'s question.
 
     >>> normalise_accept_encoding("gzip, deflate, br")
     'br,deflate,gzip'
@@ -86,29 +152,11 @@ def normalise_accept_encoding(value: str | None) -> str:
     """
     if not value:
         return ""
-    accepted: set[str] = set()
-    refused: set[str] = set()
-    wildcard = False
-    for part in value.split(","):
-        coding, _, params = part.strip().partition(";")
-        coding = coding.strip().lower()
-        if coding == "x-gzip":
-            coding = "gzip"
-        quality = 1.0
-        for param in params.split(";"):
-            name, _, raw = param.strip().partition("=")
-            if name.strip().lower() == "q":
-                try:
-                    quality = float(raw)
-                except ValueError:
-                    quality = 0.0
-        if coding == "*":
-            wildcard = quality > 0
-        elif coding in KNOWN_CODINGS:
-            (accepted if quality > 0 else refused).add(coding)
-    if wildcard:
-        accepted |= set(KNOWN_CODINGS) - refused
-    return ",".join(sorted(accepted - refused))
+    accepted, refused, wildcard = _parse_accept_encoding(value)
+    known = {coding for coding in accepted if coding in KNOWN_CODINGS}
+    if wildcard is not None and wildcard > 0:
+        known |= set(KNOWN_CODINGS) - refused
+    return ",".join(sorted(known))
 
 
 def get_header(headers: Headers, name: str) -> str | None:

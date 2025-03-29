@@ -2,6 +2,7 @@ import pytest
 
 from caching_proxy.headers import (
     CacheControl,
+    accepts_identity,
     filter_request_headers,
     filter_response_headers,
     format_cache_status,
@@ -276,10 +277,48 @@ def test_parse_entity_tags(value: str, expected: list[str]) -> None:
         ("br;q=0, *", "deflate,gzip,zstd"),
         ("gzip;q=oops", ""),
         ("compress, gzip", "gzip"),
+        # Malformed weights make the element invalid, so it is ignored.
+        ("gzip;q=1.5, br", "br"),
+        ("gzip;q=-1", ""),
+        ("gzip;q=0.1234", ""),
+        ("gzip;q=0.123", "gzip"),
+        # A coding listed twice with conflicting weights is refused.
+        ("gzip;q=0, gzip", ""),
+        ("gzip, gzip;q=0", ""),
+        ("gzip, gzip", "gzip"),
+        # Wildcards combine with explicit refusals and acceptances.
+        ("*;q=0, gzip", "gzip"),
+        ("*;q=0.5, gzip;q=0, identity;q=0", "br,deflate,zstd"),
+        (" , gzip ,, ", "gzip"),
     ],
 )
 def test_normalise_accept_encoding(value: str | None, expected: str) -> None:
     assert normalise_accept_encoding(value) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, True),
+        ("", True),
+        ("gzip", True),
+        ("identity", True),
+        ("identity;q=0", False),
+        ("gzip, identity;q=0", False),
+        ("IDENTITY;Q=0", False),
+        ("identity;q=0.0", False),
+        ("identity;q=0.001", True),
+        ("*;q=0", False),
+        ("gzip, *;q=0", False),
+        ("*;q=0, identity", True),
+        ("*;q=0, identity;q=0.5", True),
+        ("*", True),
+        ("identity;q=oops", True),  # malformed, so ignored
+        ("identity, identity;q=0", False),
+    ],
+)
+def test_accepts_identity(value: str | None, expected: bool) -> None:
+    assert accepts_identity(value) is expected
 
 
 def test_normalise_accept_encoding_examples() -> None:

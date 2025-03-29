@@ -17,7 +17,13 @@ A stored response is identified by:
    `/products?page=1` and `/products?page=2` are different entries; and
 2. the client's `Accept-Encoding`, normalised to the set of known codings it accepts (`br`,
    `deflate`, `gzip`, `zstd`). `gzip, deflate` and `deflate;q=0.8, gzip` share an entry; a client
-   that accepts no compression gets the identity entry.
+   that accepts no compression gets the identity entry. Elements with a malformed weight
+   (`q=1.5`, `q=abc`) are ignored, and a coding listed twice with conflicting weights is refused.
+
+A client that refuses the uncompressed form (`identity;q=0`, or `*;q=0` without listing
+`identity`) can't be served from these variants, because the variant for "no known coding"
+is the uncompressed one. Its request bypasses the cache and is forwarded with its own
+`Accept-Encoding`, so the origin can negotiate (or answer `406`) itself.
 
 Every encoding variant of a URL is invalidated together.
 
@@ -123,7 +129,7 @@ client fetches its own copy. See [ADR 0002](adr/0002-request-coalescing-with-sha
 | `Via` | both directions | `1.1 caching-proxy/<version>`, appended to any existing value. |
 | `X-Request-ID` | both directions | The client's ID if it sent a safe one, otherwise a new one. |
 | `X-Forwarded-For`, `-Host`, `-Proto` | requests to the origin | The client address (appended), the host it asked for and the scheme. |
-| `Accept-Encoding` | requests to the origin | The normalised value, `identity` when the client accepts no compression. |
+| `Accept-Encoding` | requests to the origin | The normalised value, `identity` when the client accepts no compression; the client's own value when it refuses identity. |
 
 Hop-by-hop headers (`Connection` and anything it lists, `Keep-Alive`, `TE`, `Trailer`,
 `Transfer-Encoding`, `Upgrade`, `Proxy-*`) are never forwarded in either direction, and the shared
