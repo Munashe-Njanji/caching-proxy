@@ -62,8 +62,13 @@ A response is stored only if all of these hold:
 `--ignore-cache-control` replaces the origin's *freshness* directives with `--ttl`, but never
 overrides the rules above: `no-store`, `private`, `Set-Cookie` and `Vary` always win.
 
-Redirects are followed by default and the final response is stored under the URL the client asked
-for. `--no-follow-redirects` passes them back instead.
+Redirects (`301`, `302`, `303`, `307`, `308`) of `GET` and `HEAD` requests are followed when they
+stay on the origin (same scheme, host and port, or the `http` to `https` upgrade of the same
+host), and the final response is stored under the URL the client asked for. Redirects to hosts
+listed with `--allow-redirect-host` are followed too, without the client's `Authorization`,
+`Cookie` or other non-standard headers. Every other redirect, redirects of other methods, and the
+last one after ten hops are passed back to the client. `--no-follow-redirects` passes them all
+back. See [ADR 0004](adr/0004-same-origin-redirects.md).
 
 ### How long it stays fresh
 

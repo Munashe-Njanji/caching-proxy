@@ -256,6 +256,11 @@ class Registry:
         self.upstream_timeouts = Counter(
             "upstream_timeouts_total", "Origin requests that timed out."
         )
+        self.redirects = Counter(
+            "upstream_redirects_total",
+            "Origin redirects: followed, refused by the redirect policy, or over the limit.",
+            labels=("outcome",),
+        )
 
     def all(self) -> tuple[Counter | Histogram, ...]:
         return (
@@ -265,6 +270,7 @@ class Registry:
             self.response_bytes,
             self.upstream_bytes,
             self.upstream_timeouts,
+            self.redirects,
         )
 
 

@@ -81,3 +81,15 @@ def test_admin_token_is_hidden_from_repr() -> None:
 def test_admin_exposed(host: str, token: str | None, exposed: bool) -> None:
     config = ProxyConfig(origin="https://e.com", host=host, admin_token=token)
     assert config.admin_exposed is exposed
+
+
+def test_redirect_hosts_are_normalised_and_deduplicated() -> None:
+    config = ProxyConfig(
+        origin="https://e.com", redirect_hosts=("CDN.e.net", "cdn.e.net", "auth.e.net:8443")
+    )
+    assert config.redirect_hosts == ("cdn.e.net", "auth.e.net:8443")
+
+
+def test_redirect_hosts_must_be_host_names() -> None:
+    with pytest.raises(ConfigError, match="redirect host"):
+        ProxyConfig(origin="https://e.com", redirect_hosts=("https://cdn.e.net",))

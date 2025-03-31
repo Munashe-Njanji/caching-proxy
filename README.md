@@ -145,6 +145,7 @@ caching-proxy --clear-cache [--port 3000] [--cache-file PATH]
 | `--stale-if-error` | `CACHING_PROXY_STALE_IF_ERROR` | `0` | Seconds an expired response may still be served if the origin fails or answers `5xx`. `0` is off. |
 | `--ignore-cache-control` | `CACHING_PROXY_IGNORE_CACHE_CONTROL` | off | Use `--ttl` instead of the origin's freshness directives. `no-store`, `private`, `Set-Cookie` and `Vary` still apply. |
 | `--no-follow-redirects` | `CACHING_PROXY_NO_FOLLOW_REDIRECTS` | off | Pass origin redirects back instead of following them. |
+| `--allow-redirect-host` | `CACHING_PROXY_ALLOW_REDIRECT_HOSTS` | none | Another host (`host` or `host:port`) whose redirects may be followed, without client credentials. Repeatable; comma-separated in the variable. |
 | `--admin-prefix` | `CACHING_PROXY_ADMIN_PREFIX` | `/__proxy` | Path prefix of the admin endpoints. |
 | `--admin-token` | `CACHING_PROXY_ADMIN_TOKEN` | none | Bearer token required by every admin endpoint except health (16 characters or more). |
 | `--otel` | `CACHING_PROXY_OTEL` | off | Export OpenTelemetry traces (needs `pip install "caching-proxy[otel]"`). |
@@ -219,7 +220,7 @@ against a real proxy and origin:
 | Requirement | How it is met |
 | --- | --- |
 | `caching-proxy --port <number> --origin <url>` starts the server | The `caching-proxy` command, installed with `pip install .`. |
-| Requests are forwarded to the origin and returned with headers | Every method and header is relayed, minus hop-by-hop headers; redirects are followed. |
+| Requests are forwarded to the origin and returned with headers | Every method and header is relayed, minus hop-by-hop headers; redirects within the origin are followed. |
 | `X-Cache: MISS` from the origin, `X-Cache: HIT` from the cache | Set on every response. |
 | A repeated request is answered from the cache | LRU cache keyed on path, query and accepted encoding. |
 | `caching-proxy --clear-cache` clears the cache | Empties a running proxy and the cache file. |

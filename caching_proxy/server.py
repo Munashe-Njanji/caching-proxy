@@ -27,7 +27,7 @@ from aiohttp.web import BaseRequest, StreamResponse
 from multidict import CIMultiDict
 from yarl import URL
 
-from caching_proxy import __version__, metrics
+from caching_proxy import __version__, metrics, redirects
 from caching_proxy.cache import (
     CachedResponse,
     Clock,
@@ -817,12 +817,13 @@ async def _open(
         started = time.perf_counter()
         try:
             response = await session.request(
-                method,
-                url,
-                headers=CIMultiDict(headers),
-                data=data,
-                allow_redirects=state.config.follow_redirects,
+                method, url, headers=CIMultiDict(headers), data=data, allow_redirects=False
             )
+            # Redirects are only followed for requests that can be repeated
+            # as they are: a streamed body can't be sent twice, and turning
+            # a POST into a GET behind the client's back would be a surprise.
+            if state.config.follow_redirects and method in {"GET", "HEAD"} and data is None:
+                response = await _follow_redirects(state, method, url, headers, response)
         except asyncio.TimeoutError as exc:
             registry.upstream_duration.observe(time.perf_counter() - started, "timeout")
             registry.upstream_timeouts.inc()
@@ -842,6 +843,56 @@ async def _open(
         if span is not None:
             span.set_attribute("http.response.status_code", response.status)
         return response
+
+
+async def _follow_redirects(
+    state: ProxyState,
+    method: str,
+    url: URL,
+    headers: list[tuple[str, str]],
+    response: ClientResponse,
+) -> ClientResponse:
+    """Follow ``response``'s redirects where the redirect policy allows.
+
+    Redirects within the origin are followed with the client's headers;
+    redirects to an allowed host are followed with only the headers in
+    :data:`redirects.CROSS_ORIGIN_HEADERS`; any other redirect is passed
+    back to the client, as is the last one if there are too many.
+    """
+    config = state.config
+    registry = state.metrics
+    session = state.session
+    assert session is not None
+    current = str(url)
+    for _ in range(redirects.MAX_REDIRECTS):
+        location = response.headers.get("Location")
+        if response.status not in redirects.REDIRECT_STATUSES or not location:
+            return response
+        decision = redirects.follow(config.origin, current, location, config.redirect_hosts)
+        if decision is None:
+            registry.redirects.inc(1, "refused")
+            logger.warning(
+                "Not following a %d redirect to another host; passing it to the client",
+                response.status,
+            )
+            return response
+        registry.redirects.inc(1, "followed")
+        response.release()
+        if decision.cross_origin:
+            headers = redirects.cross_origin_headers(headers)
+        current = decision.url
+        response = await session.request(
+            method,
+            URL(current, encoded=True),
+            headers=CIMultiDict(headers),
+            allow_redirects=False,
+        )
+    if response.status in redirects.REDIRECT_STATUSES:
+        registry.redirects.inc(1, "limit")
+        logger.warning(
+            "Stopped after %d redirects; passing the last one on", redirects.MAX_REDIRECTS
+        )
+    return response
 
 
 async def _fetch(

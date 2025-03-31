@@ -57,6 +57,36 @@ def test_redirect_following_can_be_turned_off(captured_run: list[ProxyConfig]) -
     assert captured_run[0].follow_redirects is False
 
 
+def test_redirect_hosts_flag_is_repeatable(captured_run: list[ProxyConfig]) -> None:
+    cli.main(
+        [
+            "--origin",
+            "https://dummyjson.com",
+            "--allow-redirect-host",
+            "cdn.example.net",
+            "--allow-redirect-host",
+            "auth.example.net:8443",
+        ]
+    )
+
+    assert captured_run[0].redirect_hosts == ("cdn.example.net", "auth.example.net:8443")
+
+
+def test_redirect_hosts_from_the_environment(
+    captured_run: list[ProxyConfig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CACHING_PROXY_ALLOW_REDIRECT_HOSTS", "cdn.example.net, ,auth.example.net")
+    cli.main(["--origin", "https://dummyjson.com"])
+
+    assert captured_run[0].redirect_hosts == ("cdn.example.net", "auth.example.net")
+
+
+def test_redirect_hosts_default_to_none(captured_run: list[ProxyConfig]) -> None:
+    cli.main(["--origin", "https://dummyjson.com"])
+
+    assert captured_run[0].redirect_hosts == ()
+
+
 def test_stale_if_error_flag(captured_run: list[ProxyConfig]) -> None:
     cli.main(["--origin", "https://dummyjson.com", "--stale-if-error", "600"])
 

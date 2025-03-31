@@ -20,4 +20,8 @@ Security tab, rather than in a public issue.
   through these headers should not be put behind a shared cache.
 - **Logs are redacted.** Query-string values are replaced with `*` in every log line, and origin
   URLs with credentials in them are rejected.
+- **Redirects stay on the origin.** The proxy follows redirects only within the configured origin
+  (and the `http` to `https` upgrade), so an origin response can't make it fetch an internal
+  address. Add other hosts with `--allow-redirect-host` only if you trust them; client credentials
+  are never sent to them.
 - **One process per cache file.** Two processes writing the same file overwrite each other.

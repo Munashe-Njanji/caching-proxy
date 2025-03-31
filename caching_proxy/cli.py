@@ -152,6 +152,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="pass origin redirects back to the client instead of following them",
     )
     parser.add_argument(
+        "--allow-redirect-host",
+        dest="redirect_hosts",
+        action="append",
+        metavar="HOST",
+        default=[h for h in (_env("ALLOW_REDIRECT_HOSTS") or "").split(",") if h.strip()],
+        help=(
+            "another host (or host:port) whose redirects may be followed; repeatable. "
+            "By default only redirects within the origin are followed"
+        ),
+    )
+    parser.add_argument(
         "--admin-prefix",
         default=_env("ADMIN_PREFIX", DEFAULT_ADMIN_PREFIX),
         help="path prefix of the health, stats and purge endpoints",
@@ -281,6 +292,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             upstream_connections=args.upstream_connections,
             respect_cache_control=not args.ignore_cache_control,
             follow_redirects=not args.no_follow_redirects,
+            redirect_hosts=tuple(args.redirect_hosts),
             stale_if_error=args.stale_if_error,
             flush_interval=args.flush_interval,
             admin_prefix=args.admin_prefix,

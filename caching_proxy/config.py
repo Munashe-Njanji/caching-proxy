@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from caching_proxy.redirects import normalise_redirect_host
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_TTL_SECONDS = 300.0
 DEFAULT_MAX_ENTRIES = 1024
@@ -66,9 +68,12 @@ class ProxyConfig:
             Requests beyond that wait for a free connection.
         respect_cache_control: Honour the origin's ``Cache-Control``,
             ``Vary`` and ``Set-Cookie`` headers when deciding what to cache.
-        follow_redirects: Follow origin redirects and return (and cache) the
-            final response, as the client would see it. When off, redirects
-            are passed back to the client unchanged.
+        follow_redirects: Follow origin redirects for ``GET`` and ``HEAD`` and
+            return (and cache) the final response, as the client would see
+            it. Only redirects within the origin, or to ``redirect_hosts``,
+            are followed; others are passed back to the client unchanged.
+        redirect_hosts: Other hosts (``host`` or ``host:port``) the proxy may
+            follow redirects to. Client credentials are not sent to them.
         stale_if_error: Seconds a response may still be served after it goes
             stale when the origin is down, times out or answers with a 5xx.
             ``0`` turns this off.
@@ -93,6 +98,7 @@ class ProxyConfig:
     upstream_connections: int = DEFAULT_UPSTREAM_CONNECTIONS
     respect_cache_control: bool = True
     follow_redirects: bool = True
+    redirect_hosts: tuple[str, ...] = ()
     stale_if_error: float = 0.0
     flush_interval: float = DEFAULT_FLUSH_INTERVAL
     admin_prefix: str = DEFAULT_ADMIN_PREFIX
@@ -121,6 +127,11 @@ class ProxyConfig:
             raise ConfigError(f"stale_if_error must not be negative, got {self.stale_if_error}")
         if self.flush_interval <= 0:
             raise ConfigError(f"flush_interval must be positive, got {self.flush_interval}")
+        try:
+            hosts = tuple(dict.fromkeys(normalise_redirect_host(h) for h in self.redirect_hosts))
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+        object.__setattr__(self, "redirect_hosts", hosts)
         prefix = "/" + self.admin_prefix.strip("/")
         if prefix == "/":
             raise ConfigError("admin_prefix must not be the root path")

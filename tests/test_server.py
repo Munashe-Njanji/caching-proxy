@@ -67,6 +67,10 @@ class Origin:
         self.app.router.add_get("/no-transform", self.no_transform)
         self.app.router.add_get("/headers", self.headers)
         self.app.router.add_get("/redirect", self.redirect)
+        self.app.router.add_route("*", "/to/{status}", self.redirect_with)
+        self.app.router.add_get("/away", self.redirect_away)
+        self.app.router.add_get("/loop", self.redirect_loop)
+        self.elsewhere = "http://127.0.0.1:9/"
         self.app.router.add_get("/etag", self.etag)
         self.app.router.add_get("/aged", self.aged)
         self.app.router.add_get("/large", self.large)
@@ -177,6 +181,16 @@ class Origin:
 
     async def redirect(self, request: web.Request) -> web.Response:
         raise web.HTTPFound("/products")
+
+    async def redirect_with(self, request: web.Request) -> web.Response:
+        target = "/echo" if request.method != "GET" else "/products"
+        return web.Response(status=int(request.match_info["status"]), headers={"Location": target})
+
+    async def redirect_away(self, request: web.Request) -> web.Response:
+        raise web.HTTPFound(self.elsewhere + "internal")
+
+    async def redirect_loop(self, request: web.Request) -> web.Response:
+        raise web.HTTPFound("/loop")
 
     async def raw(self, request: web.Request) -> web.Response:
         return web.json_response({"raw_path": request.raw_path})
@@ -821,6 +835,110 @@ async def test_redirects_are_followed_and_cached_by_default(
     assert first.headers["X-Cache"] == "MISS"
     assert second.headers["X-Cache"] == "HIT"
     assert origin.calls["/redirect"] == 1
+
+
+class Internal:
+    """Another server on the proxy's network that the origin tries to send it to."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, str]] = []
+        self.app = web.Application()
+        self.app.router.add_get("/internal", self.handle)
+        self.server: TestServer | None = None
+
+    async def handle(self, request: web.Request) -> web.Response:
+        self.requests.append(dict(request.headers))
+        return web.json_response({"secret": "internal"})
+
+
+@pytest.fixture
+async def internal(aiohttp_server: Any, origin: Origin) -> Internal:
+    internal = Internal()
+    internal.server = await aiohttp_server(internal.app)
+    origin.elsewhere = str(internal.server.make_url("/"))
+    return internal
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+async def test_same_origin_redirects_are_followed_for_get(
+    proxy: TestClient, origin: Origin, status: int
+) -> None:
+    response = await proxy.get(f"/to/{status}", allow_redirects=False)
+
+    assert response.status == 200
+    assert (await response.json())["products"] == ["laptop", "phone"]
+    assert origin.calls["/products"] == 1
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+async def test_redirects_of_unsafe_methods_go_back_to_the_client(
+    proxy: TestClient, origin: Origin, status: int
+) -> None:
+    response = await proxy.post(f"/to/{status}", data=b"payload", allow_redirects=False)
+
+    # The body was streamed to the origin once and can't be replayed, and
+    # changing the method is the client's decision, so the client decides.
+    assert response.status == status
+    assert response.headers["Location"] == "/echo"
+    assert origin.calls["/echo"] == 0
+    assert origin.methods.count("POST") == 1
+
+
+async def test_redirects_to_other_hosts_are_not_followed(
+    proxy: TestClient, origin: Origin, internal: Internal
+) -> None:
+    response = await proxy.get("/away", allow_redirects=False)
+    metrics_text = await (await proxy.get("/__proxy/metrics")).text()
+
+    assert response.status == 302
+    assert response.headers["Location"] == origin.elsewhere + "internal"
+    assert internal.requests == []
+    assert 'caching_proxy_upstream_redirects_total{outcome="refused"} 1' in metrics_text
+
+
+async def test_allowed_redirect_hosts_are_followed_without_credentials(
+    make_proxy: ProxyFactory, origin: Origin, internal: Internal
+) -> None:
+    assert internal.server is not None
+    proxy = await make_proxy(redirect_hosts=(f"127.0.0.1:{internal.server.port}",))
+
+    response = await proxy.get(
+        "/away",
+        headers={
+            "Authorization": "Bearer secret",
+            "Cookie": "session=abc",
+            "X-Api-Key": "key",
+            "Accept-Language": "en",
+        },
+        allow_redirects=False,
+    )
+
+    assert response.status == 200
+    assert await response.json() == {"secret": "internal"}
+    [seen] = internal.requests
+    assert "Authorization" not in seen
+    assert "Cookie" not in seen
+    assert "X-Api-Key" not in seen
+    assert seen["Accept-Language"] == "en"
+    assert "X-Request-ID" in seen
+
+
+async def test_same_origin_redirects_keep_the_client_headers(
+    proxy: TestClient, origin: Origin
+) -> None:
+    response = await proxy.get("/to/302", headers={"X-Api-Key": "key"}, allow_redirects=False)
+
+    assert response.status == 200
+    assert origin.calls["/products"] == 1
+
+
+async def test_redirect_loops_stop_and_pass_the_last_redirect_back(
+    proxy: TestClient, origin: Origin
+) -> None:
+    response = await proxy.get("/loop", allow_redirects=False)
+
+    assert response.status == 302
+    assert origin.calls["/loop"] == 11  # the request plus ten redirects
 
 
 async def test_redirects_can_be_passed_through(make_proxy: ProxyFactory) -> None:
