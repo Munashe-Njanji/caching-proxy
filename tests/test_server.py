@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import socket
 from collections import Counter
@@ -1200,6 +1201,27 @@ async def test_cache_survives_a_restart(make_proxy: ProxyFactory, origin: Origin
 
     assert response.headers["X-Cache"] == "HIT"
     assert origin.calls["/products"] == 1
+
+
+async def test_upgraded_cache_files_keep_must_revalidate(
+    make_proxy: ProxyFactory, origin: Origin, clock: FakeClock, tmp_path: Path
+) -> None:
+    first = await make_proxy()
+    await first.get("/strict")  # max-age=10, must-revalidate
+    await first.close()
+    # Rewrite the file as 1.x wrote it, without the allow_stale field.
+    path = tmp_path / "cache.json"
+    data = json.loads(path.read_text())
+    for entry in data["entries"].values():
+        del entry["allow_stale"]
+    path.write_text(json.dumps(data))
+
+    upgraded = await make_proxy(stale_if_error=600)
+    clock.advance(30)
+    origin.broken = True
+    response = await upgraded.get("/strict")
+
+    assert response.status == 503  # not served stale despite --stale-if-error
 
 
 async def test_cache_can_be_memory_only(

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from caching_proxy.cache import CachedResponse
+from caching_proxy.headers import stale_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -35,13 +36,17 @@ def decode_entry(data: Mapping[str, Any]) -> CachedResponse:
     """Inverse of :func:`encode_entry`. Raises ``ValueError`` on malformed data."""
     try:
         headers = tuple((str(name), str(value)) for name, value in data["headers"])
+        # Files written before 2.0 have no allow_stale field. Defaulting it to
+        # True would let --stale-if-error serve an old entry that said
+        # must-revalidate, so it is worked out from the stored headers instead.
+        allow_stale = bool(data["allow_stale"]) if "allow_stale" in data else stale_allowed(headers)
         return CachedResponse(
             status=int(data["status"]),
             headers=headers,
             body=base64.b64decode(data["body"], validate=True),
             stored_at=float(data["stored_at"]),
             expires_at=float(data["expires_at"]),
-            allow_stale=bool(data.get("allow_stale", True)),
+            allow_stale=allow_stale,
         )
     except (KeyError, TypeError, binascii.Error) as exc:
         raise ValueError(f"malformed cache entry: {exc}") from exc
