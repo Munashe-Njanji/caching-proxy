@@ -200,6 +200,42 @@ def test_clear_and_prefix_purges_cancel_in_flight_stores(cache: ResponseCache, p
     assert cache.store("/products/1", status=200, headers=(), body=b"", token=token) is None
 
 
+def test_prefix_purges_leave_unrelated_in_flight_stores_alone(cache: ResponseCache) -> None:
+    users = cache.token("/users/42")
+    products = cache.token("/products/1")
+    product_list = cache.token("/products?page=2")
+    lookalike = cache.token("/products-old")
+
+    cache.delete_prefix("/products")
+
+    assert cache.store("/users/42", status=200, headers=(), body=b"", token=users) is not None
+    assert cache.store("/products-old", status=200, headers=(), body=b"", token=lookalike)
+    assert cache.store("/products/1", status=200, headers=(), body=b"", token=products) is None
+    assert (
+        cache.store("/products?page=2", status=200, headers=(), body=b"", token=product_list)
+        is None
+    )
+
+
+def test_tokens_taken_after_a_prefix_purge_are_valid(cache: ResponseCache) -> None:
+    cache.delete_prefix("/products")
+    token = cache.token("/products/1")
+
+    assert cache.store("/products/1", status=200, headers=(), body=b"", token=token) is not None
+
+
+def test_prefix_purge_history_is_bounded(cache: ResponseCache) -> None:
+    import caching_proxy.cache as module
+
+    token = cache.token("/unrelated")
+    for index in range(module._MAX_TRACKED_PURGES + 1):
+        cache.delete_prefix(f"/p{index}")
+
+    assert len(cache._purges) <= module._MAX_TRACKED_PURGES
+    # Forgetting history is only safe if old tokens are refused.
+    assert cache.store("/unrelated", status=200, headers=(), body=b"", token=token) is None
+
+
 def test_other_keys_are_unaffected_by_an_invalidation(cache: ResponseCache) -> None:
     token = cache.token("/b")
     cache.delete("/a")

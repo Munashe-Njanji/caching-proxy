@@ -1224,6 +1224,22 @@ async def test_upgraded_cache_files_keep_must_revalidate(
     assert response.status == 503  # not served stale despite --stale-if-error
 
 
+async def test_prefix_purge_does_not_cancel_unrelated_fetches(
+    proxy: TestClient, origin: Origin
+) -> None:
+    origin.delay = 0.2
+    unrelated = asyncio.ensure_future(proxy.get("/slow"))
+    purged = asyncio.ensure_future(proxy.get("/items/1"))
+    await asyncio.sleep(0.05)  # both fetches are now waiting on the origin
+
+    await proxy.delete("/__proxy/cache", params={"prefix": "/items"})
+    await asyncio.gather(unrelated, purged)
+    origin.delay = 0
+
+    assert (await proxy.get("/slow")).headers["X-Cache"] == "HIT"
+    assert (await proxy.get("/items/1")).headers["X-Cache"] == "MISS"
+
+
 async def test_cache_can_be_memory_only(
     make_proxy: ProxyFactory, origin: Origin, tmp_path: Path
 ) -> None:

@@ -13,10 +13,13 @@ Clock = Callable[[], float]
 #: An opaque value identifying the state of one key. A fetch records it before
 #: going to the origin and passes it back to :meth:`ResponseCache.store`, which
 #: refuses the write if the key was invalidated in the meantime.
-Token = tuple[int, int]
+Token = tuple[int, int, int]
 
 #: Invalidated keys whose generation is remembered before the table is reset.
 _MAX_TRACKED_GENERATIONS = 10_000
+
+#: Prefix purges remembered before the list is reset.
+_MAX_TRACKED_PURGES = 1_000
 
 #: Separates a URL from its content-coding variant in a cache key. A raw
 #: request target can never contain a space, so the two cannot be confused.
@@ -168,6 +171,9 @@ class ResponseCache:
     _version: int = field(default=0, repr=False)
     _generations: dict[str, int] = field(default_factory=dict, repr=False)
     _epoch: int = field(default=0, repr=False)
+    #: (sequence number, prefix) of each prefix purge since the epoch began.
+    _purges: list[tuple[int, str]] = field(default_factory=list, repr=False)
+    _purge_seq: int = field(default=0, repr=False)
     _saved_version: int = field(default=0, repr=False)
 
     def __post_init__(self) -> None:
@@ -288,7 +294,7 @@ class ResponseCache:
         lifetime = self.default_ttl if ttl is None else ttl
         if lifetime <= 0:
             raise ValueError("ttl must be positive")
-        if token is not None and token != self.token(key):
+        if token is not None and not self._token_valid(key, token):
             self.stats.discarded_stores += 1
             return None
         born = self.clock() - max(0.0, age)
@@ -318,14 +324,31 @@ class ResponseCache:
         Tokens are per URL, so invalidating a URL cancels in-flight stores of
         every encoding variant.
         """
-        return (self._epoch, self._generations.get(base_key(key), 0))
+        return (self._epoch, self._generations.get(base_key(key), 0), self._purge_seq)
+
+    def _token_valid(self, key: str, token: Token) -> bool:
+        """Whether nothing has invalidated ``key`` since ``token`` was taken.
+
+        A prefix purge only cancels stores for keys beneath its prefix, so
+        purging ``/products`` does not stop an in-flight fetch of
+        ``/users/42`` from being cached.
+        """
+        epoch, generation, purge_seq = token
+        if epoch != self._epoch or generation != self._generations.get(base_key(key), 0):
+            return False
+        return not any(seq > purge_seq and under_path(key, prefix) for seq, prefix in self._purges)
+
+    def _new_epoch(self) -> None:
+        """Invalidate every outstanding token and forget per-key history."""
+        self._epoch += 1
+        self._generations.clear()
+        self._purges.clear()
 
     def _bump(self, key: str) -> None:
         if len(self._generations) >= _MAX_TRACKED_GENERATIONS:
             # Forgetting individual generations is safe as long as every
             # outstanding token is invalidated too.
-            self._generations.clear()
-            self._epoch += 1
+            self._new_epoch()
         self._generations[key] = self._generations.get(key, 0) + 1
 
     def delete(self, key: str) -> bool:
@@ -353,7 +376,11 @@ class ResponseCache:
         doomed = [key for key in self._entries if under_path(key, prefix)]
         for key in doomed:
             self._remove(key)
-        self._epoch += 1  # also cancels in-flight stores under the prefix
+        # Cancel in-flight stores beneath the prefix, and only those.
+        if len(self._purges) >= _MAX_TRACKED_PURGES:
+            self._new_epoch()
+        self._purge_seq += 1
+        self._purges.append((self._purge_seq, prefix))
         self.stats.invalidations += 1
         if doomed:
             self._touch()
@@ -381,7 +408,7 @@ class ResponseCache:
         count = len(self._entries)
         self._entries.clear()
         self._bytes = 0
-        self._epoch += 1
+        self._new_epoch()
         self.stats.invalidations += 1
         self._touch()
         return count
