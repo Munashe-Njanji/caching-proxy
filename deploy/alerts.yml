@@ -34,3 +34,11 @@ groups:
           severity: info
         annotations:
           summary: The cache is at its byte limit and evicting; consider --max-cache-bytes.
+
+      - alert: CachingProxyResponsesCutShort
+        expr: sum(rate(caching_proxy_incomplete_responses_total{reason=~"upstream_.*"}[5m])) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: The origin keeps stopping partway through large responses (timeouts or dropped connections).

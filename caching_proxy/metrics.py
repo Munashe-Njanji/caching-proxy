@@ -254,7 +254,14 @@ class Registry:
             "upstream_response_bytes_total", "Body bytes received from the origin."
         )
         self.upstream_timeouts = Counter(
-            "upstream_timeouts_total", "Origin requests that timed out."
+            "upstream_timeouts_total",
+            "Origin requests that timed out, waiting for the headers or partway through the body.",
+            labels=("phase",),
+        )
+        self.incomplete_responses = Counter(
+            "incomplete_responses_total",
+            "Streamed responses cut short after their headers were sent, by cause.",
+            labels=("reason",),
         )
         self.redirects = Counter(
             "upstream_redirects_total",
@@ -270,6 +277,7 @@ class Registry:
             self.response_bytes,
             self.upstream_bytes,
             self.upstream_timeouts,
+            self.incomplete_responses,
             self.redirects,
         )
 

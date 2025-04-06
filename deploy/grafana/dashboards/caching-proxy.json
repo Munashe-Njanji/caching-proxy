@@ -315,8 +315,8 @@
         },
         {
           "refId": "B",
-          "expr": "rate(caching_proxy_upstream_timeouts_total[5m])",
-          "legendFormat": "timeouts",
+          "expr": "sum by (phase) (rate(caching_proxy_upstream_timeouts_total[5m]))",
+          "legendFormat": "timeouts ({{phase}})",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -326,6 +326,24 @@
           "refId": "C",
           "expr": "rate(caching_proxy_cache_stale_hits_total[5m])",
           "legendFormat": "stale served",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "D",
+          "expr": "sum by (reason) (rate(caching_proxy_incomplete_responses_total[5m]))",
+          "legendFormat": "cut short ({{reason}})",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "E",
+          "expr": "sum by (outcome) (rate(caching_proxy_upstream_redirects_total{outcome!=\"followed\"}[5m]))",
+          "legendFormat": "redirects {{outcome}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"

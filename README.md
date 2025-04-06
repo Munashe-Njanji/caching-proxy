@@ -264,7 +264,10 @@ how coalescing works, and why encodings are relayed untouched.
 
 - **Metrics** at `/__proxy/metrics`: `request_duration_seconds` and
   `upstream_request_duration_seconds` histograms, `responses_total` by cache result and status
-  class, `response_bytes_total` and `upstream_response_bytes_total`, upstream timeouts and errors,
+  class, `response_bytes_total` and `upstream_response_bytes_total`, upstream timeouts (waiting
+  for headers or partway through a body) and errors, responses cut short after their headers
+  were sent (`incomplete_responses_total` by cause: origin timeout, origin error, client gone),
+  redirects followed or refused,
   plus every cache counter (hits, misses, evictions, invalidations, revalidations, stale hits,
   coalesced requests, persistence failures) and gauges for entries and bytes. Labels only take
   values from small fixed sets, never paths or client addresses.
@@ -276,7 +279,9 @@ how coalescing works, and why encodings are relayed untouched.
 - **Request IDs**: the client's `X-Request-ID` if it is safe, otherwise a new one, returned to the
   client and forwarded to the origin.
 - **Tracing**: with `--otel`, a server span per request and a client span per origin call, with
-  `traceparent` propagated both ways.
+  `traceparent` propagated both ways. The client span ends when the origin's headers arrive; the
+  server span covers the whole body and records `caching_proxy.stream_outcome` when a streamed
+  body is cut short.
 
 ## Limitations
 

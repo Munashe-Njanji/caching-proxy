@@ -242,6 +242,7 @@ async def request_id_middleware(
 
 
 BODY_BYTES_KEY = "caching_proxy.body_bytes"
+STREAM_OUTCOME_KEY = "caching_proxy.stream_outcome"
 _CACHE_RESULTS = frozenset({"HIT", "MISS", "BYPASS"})
 
 
@@ -266,11 +267,15 @@ async def metrics_middleware(
         except Exception:
             _record_request(state, "ERROR", 500, 0, time.perf_counter() - started)
             raise
+        outcome = request.get(STREAM_OUTCOME_KEY, STREAM_COMPLETE)
         if span is not None:
             span.set_attribute("http.response.status_code", response.status)
             span.set_attribute("caching_proxy.cache", response.headers.get("X-Cache", "ERROR"))
+            span.set_attribute("caching_proxy.stream_outcome", outcome)
             if response.status >= 500:
                 span.set_attribute("error.type", str(response.status))
+            elif outcome != STREAM_COMPLETE:
+                span.set_attribute("error.type", outcome)
     cache = response.headers.get("X-Cache", "")
     cache = cache if cache in _CACHE_RESULTS else "ERROR"
     if BODY_BYTES_KEY in request:
@@ -322,6 +327,7 @@ class RedactingAccessLogger(AbstractAccessLogger):
                 "status": response.status,
                 "bytes": response.body_length,
                 "cache": cache,
+                "stream": request.get(STREAM_OUTCOME_KEY),
                 "duration_ms": round(time * 1000, 3),
             },
         )
@@ -826,7 +832,7 @@ async def _open(
                 response = await _follow_redirects(state, method, url, headers, response)
         except asyncio.TimeoutError as exc:
             registry.upstream_duration.observe(time.perf_counter() - started, "timeout")
-            registry.upstream_timeouts.inc()
+            registry.upstream_timeouts.inc(1, "headers")
             if span is not None:
                 span.record_exception(exc)
                 span.set_attribute("error.type", "timeout")
@@ -918,13 +924,17 @@ async def _fetch(
             return OpenStream(response)
         chunks: list[bytes] = []
         size = 0
-        async for chunk in response.content.iter_chunked(STREAM_CHUNK_BYTES):
-            chunks.append(chunk)
-            size += len(chunk)
-            if size > limit:
-                keep_open = True
-                state.metrics.upstream_bytes.inc(size)
-                return OpenStream(response, head=b"".join(chunks))
+        try:
+            async for chunk in response.content.iter_chunked(STREAM_CHUNK_BYTES):
+                chunks.append(chunk)
+                size += len(chunk)
+                if size > limit:
+                    keep_open = True
+                    state.metrics.upstream_bytes.inc(size)
+                    return OpenStream(response, head=b"".join(chunks))
+        except asyncio.TimeoutError:
+            state.metrics.upstream_timeouts.inc(1, "body")
+            raise
         state.metrics.upstream_bytes.inc(size)
         return UpstreamResponse(
             status=response.status,
@@ -938,10 +948,25 @@ async def _fetch(
             response.release()
 
 
+#: How a streamed response ended. Only "complete" delivered the whole body.
+STREAM_COMPLETE = "complete"
+STREAM_UPSTREAM_TIMEOUT = "upstream_timeout"
+STREAM_UPSTREAM_ERROR = "upstream_error"
+STREAM_CLIENT_DISCONNECT = "client_disconnect"
+STREAM_CANCELLED = "cancelled"
+
+
 async def _stream_to_client(
     request: web.Request, upstream: OpenStream, cache_status: str, detail: str
 ) -> web.StreamResponse:
-    """Relay an open origin response to the client piece by piece, without buffering it."""
+    """Relay an open origin response to the client piece by piece, without buffering it.
+
+    Once the headers have gone out the status can't change, so a transfer
+    that fails halfway is recorded instead: the outcome goes on the request
+    (for the access log and the request's span) and into
+    ``incomplete_responses_total``, and the connection is closed so the
+    client sees a short body rather than a clean ending.
+    """
     origin = upstream.response
     headers: CIMultiDict[str] = CIMultiDict(filter_response_headers(origin.headers.items()))
     headers[REQUEST_ID_HEADER] = request[REQUEST_ID_KEY]
@@ -953,6 +978,8 @@ async def _stream_to_client(
         # The body is relayed unmodified, so the origin's length still holds.
         response.content_length = origin.content_length
     sent = 0
+    received = len(upstream.head)
+    outcome = STREAM_COMPLETE
     registry = request.app[STATE].metrics
     try:
         await response.prepare(request)
@@ -960,23 +987,58 @@ async def _stream_to_client(
             if upstream.head:
                 await response.write(upstream.head)
                 sent += len(upstream.head)
-            async for chunk in origin.content.iter_chunked(STREAM_CHUNK_BYTES):
+            while True:
+                try:
+                    chunk = await origin.content.read(STREAM_CHUNK_BYTES)
+                except asyncio.TimeoutError:
+                    outcome = STREAM_UPSTREAM_TIMEOUT
+                    registry.upstream_timeouts.inc(1, "body")
+                    break
+                except ClientError:
+                    outcome = STREAM_UPSTREAM_ERROR
+                    break
+                if not chunk:
+                    break
+                received += len(chunk)
+                registry.upstream_bytes.inc(len(chunk))
                 await response.write(chunk)
                 sent += len(chunk)
-                registry.upstream_bytes.inc(len(chunk))
-        await response.write_eof()
-    except (ClientError, asyncio.TimeoutError) as exc:
-        # The status line has gone out, so the only honest signal left is to
-        # cut the connection short rather than end the body cleanly.
-        logger.warning(
-            "Origin stopped mid-response for %s: %s",
-            redact_target(request.raw_path),
-            type(exc).__name__,
-        )
-        response.force_close()
+        if outcome == STREAM_COMPLETE:
+            await response.write_eof()
+        else:
+            # The status line has gone out, so the only honest signal left is
+            # to cut the connection short rather than end the body cleanly.
+            # Closing the transport (not just marking the connection for
+            # closing) matters for chunked bodies: otherwise aiohttp ends the
+            # response with the final empty chunk, and the client takes the
+            # truncated body for a complete one.
+            response.force_close()
+            if request.transport is not None:
+                request.transport.close()
+    except ConnectionResetError:
+        # The client went away (aiohttp's ClientConnectionResetError is one).
+        outcome = STREAM_CLIENT_DISCONNECT
+    except asyncio.CancelledError:
+        # aiohttp cancels the handler when the client's connection drops
+        # (with handler cancellation on), so a closed transport means the
+        # client left; otherwise the server is shutting down.
+        transport = request.transport
+        gone = transport is None or transport.is_closing()
+        outcome = STREAM_CLIENT_DISCONNECT if gone else STREAM_CANCELLED
+        raise
     finally:
         upstream.release()
         request[BODY_BYTES_KEY] = sent
+        request[STREAM_OUTCOME_KEY] = outcome
+        if outcome != STREAM_COMPLETE:
+            registry.incomplete_responses.inc(1, outcome)
+            logger.warning(
+                "Response for %s ended early (%s): %d bytes from the origin, %d sent",
+                redact_target(request.raw_path),
+                outcome,
+                received,
+                sent,
+            )
     return response
 
 

@@ -35,6 +35,7 @@ STRUCTURED_FIELDS = (
     "status",
     "bytes",
     "cache",
+    "stream",
     "duration_ms",
 )
 

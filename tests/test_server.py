@@ -76,6 +76,10 @@ class Origin:
         self.app.router.add_get("/aged", self.aged)
         self.app.router.add_get("/large", self.large)
         self.app.router.add_get("/large-chunked", self.large_chunked)
+        self.app.router.add_get("/truncated", self.truncated)
+        self.app.router.add_get("/drip", self.drip)
+        self.drip_pause = 0.0
+        self.drip_chunks = 20
         self.app.router.add_post("/upload", self.upload)
         self.app.router.add_get("/strict", self.strict)
         self.flip_mode = "ok"
@@ -159,6 +163,24 @@ class Origin:
         await response.prepare(request)
         for offset in range(0, len(LARGE), 100_000):
             await response.write(LARGE[offset : offset + 100_000])
+        await response.write_eof()
+        return response
+
+    async def truncated(self, request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse()
+        response.content_length = len(LARGE)  # promises 2 MiB...
+        await response.prepare(request)
+        await response.write(LARGE[:300_000])  # ...sends 300 KB and hangs up
+        assert request.transport is not None
+        request.transport.close()
+        return response
+
+    async def drip(self, request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse()
+        await response.prepare(request)
+        for _ in range(self.drip_chunks):
+            await response.write(b"x" * 65_536)
+            await asyncio.sleep(self.drip_pause)
         await response.write_eof()
         return response
 
@@ -1512,7 +1534,7 @@ async def test_latency_traffic_and_error_metrics(make_proxy: ProxyFactory, origi
     assert 'caching_proxy_responses_total{cache="ERROR",status_class="5xx"} 1' in text
     assert 'caching_proxy_upstream_request_duration_seconds_count{outcome="2xx"} 2' in text
     assert 'caching_proxy_upstream_request_duration_seconds_count{outcome="timeout"} 1' in text
-    assert "caching_proxy_upstream_timeouts_total 1" in text
+    assert 'caching_proxy_upstream_timeouts_total{phase="headers"} 1' in text
     assert "stats" not in text  # no path labels, ever
 
 
@@ -1563,3 +1585,88 @@ async def test_origin_failures_are_recorded_on_the_client_span(make_proxy: Proxy
     assert client.exceptions
     assert client.attributes["error.type"] == "ClientConnectorError"
     assert server.attributes["error.type"] == "502"
+
+
+# Interrupted streams ---------------------------------------------------------
+
+
+async def metric_lines(proxy: TestClient, name: str) -> list[str]:
+    text = await (await proxy.get("/__proxy/metrics")).text()
+    return [line for line in text.splitlines() if line.startswith(f"caching_proxy_{name}")]
+
+
+async def test_origin_hanging_up_midway_is_recorded_as_incomplete(
+    make_proxy: ProxyFactory, caplog: pytest.LogCaptureFixture
+) -> None:
+    proxy = await make_proxy(max_body_bytes=1024)
+
+    response = await proxy.get("/truncated")
+    assert response.status == 200  # the headers had already gone out
+    with pytest.raises(Exception):  # noqa: B017, PT011 - the body is cut short
+        await response.read()
+
+    lines = await metric_lines(proxy, "incomplete_responses_total")
+    assert 'caching_proxy_incomplete_responses_total{reason="upstream_error"} 1' in lines
+    assert "ended early (upstream_error)" in caplog.text
+
+
+async def test_origin_stalling_midway_is_a_body_timeout(
+    make_proxy: ProxyFactory, origin: Origin
+) -> None:
+    proxy = await make_proxy(max_body_bytes=1024, upstream_timeout=0.2)
+    origin.drip_pause = 0.5
+
+    response = await proxy.get("/drip")
+    with pytest.raises(Exception):  # noqa: B017, PT011
+        await response.read()
+
+    timeouts = await metric_lines(proxy, "upstream_timeouts_total")
+    incomplete = await metric_lines(proxy, "incomplete_responses_total")
+    assert 'caching_proxy_upstream_timeouts_total{phase="body"} 1' in timeouts
+    assert 'caching_proxy_incomplete_responses_total{reason="upstream_timeout"} 1' in incomplete
+
+
+async def test_buffered_body_timeout_is_counted_as_a_body_timeout(
+    make_proxy: ProxyFactory, origin: Origin
+) -> None:
+    proxy = await make_proxy(upstream_timeout=0.2)  # 1.25 MiB fits the 10 MiB buffer
+    origin.drip_pause = 0.5
+
+    response = await proxy.get("/drip")
+
+    assert response.status == 504
+    timeouts = await metric_lines(proxy, "upstream_timeouts_total")
+    assert 'caching_proxy_upstream_timeouts_total{phase="body"} 1' in timeouts
+
+
+async def test_client_disconnecting_midway_is_recorded(
+    make_proxy: ProxyFactory, origin: Origin
+) -> None:
+    proxy = await make_proxy(max_body_bytes=1024)
+    origin.drip_pause = 0.02
+    origin.drip_chunks = 200
+
+    host, port = proxy.server.host, proxy.server.port
+    reader, writer = await asyncio.open_connection(host, port)
+    writer.write(f"GET /drip HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+    await writer.drain()
+    await reader.readuntil(b"\r\n\r\n")  # headers arrive...
+    writer.close()  # ...and the client leaves
+    await writer.wait_closed()
+
+    for _ in range(100):
+        lines = await metric_lines(proxy, "incomplete_responses_total")
+        if lines:
+            break
+        await asyncio.sleep(0.05)
+    assert 'caching_proxy_incomplete_responses_total{reason="client_disconnect"} 1' in lines
+
+
+async def test_complete_streams_are_not_counted_as_incomplete(make_proxy: ProxyFactory) -> None:
+    proxy = await make_proxy(max_body_bytes=1024)
+
+    response = await proxy.get("/large-chunked")
+    assert len(await response.read()) == len(LARGE)
+
+    lines = await metric_lines(proxy, "incomplete_responses_total")
+    assert [line for line in lines if not line.startswith("#")] == []
