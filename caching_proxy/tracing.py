@@ -34,8 +34,10 @@ class Tracing:
         inject: Callable[[MutableMapping[str, str]], None] | None = None,
         server_kind: Any = None,
         client_kind: Any = None,
+        shutdown: Callable[[], None] | None = None,
     ) -> None:
         self._tracer = tracer
+        self._shutdown = shutdown
         self._extract = extract
         self._inject = inject
         self._server_kind = server_kind
@@ -50,13 +52,26 @@ class Tracing:
         """Use the globally configured OpenTelemetry tracer provider."""
         from opentelemetry import propagate, trace
 
+        provider = trace.get_tracer_provider()
         return cls(
-            trace.get_tracer("caching_proxy", __version__),
+            provider.get_tracer("caching_proxy", __version__),
             extract=lambda carrier: propagate.extract(dict(carrier)),
             inject=propagate.inject,
             server_kind=trace.SpanKind.SERVER,
             client_kind=trace.SpanKind.CLIENT,
+            shutdown=_flush_and_shut_down(provider),
         )
+
+    def close(self) -> None:
+        """Export any spans still buffered and stop the exporter.
+
+        The SDK batches spans and sends them in the background, so without
+        this a container that stops right after a burst of requests would
+        drop the last batch. Blocking; call it from a worker thread.
+        """
+        if self._shutdown is not None:
+            shutdown, self._shutdown = self._shutdown, None
+            shutdown()
 
     @contextlib.contextmanager
     def server_span(
@@ -92,6 +107,26 @@ class Tracing:
         lowered = {name.lower() for name in carrier}
         headers[:] = [(n, v) for n, v in headers if n.lower() not in lowered]
         headers.extend(carrier.items())
+
+
+def _flush_and_shut_down(provider: Any) -> Callable[[], None] | None:
+    """A callable that flushes and shuts down ``provider``, if it supports that.
+
+    The API's default provider (no SDK installed or configured) has neither
+    method, and then there is nothing to flush.
+    """
+    flush = getattr(provider, "force_flush", None)
+    stop = getattr(provider, "shutdown", None)
+    if flush is None and stop is None:
+        return None
+
+    def shut_down() -> None:
+        if flush is not None:
+            flush()
+        if stop is not None:
+            stop()
+
+    return shut_down
 
 
 def setup_opentelemetry() -> None:

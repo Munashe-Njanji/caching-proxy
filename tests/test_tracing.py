@@ -112,3 +112,29 @@ def test_setup_without_the_extra_explains_what_to_install(monkeypatch: pytest.Mo
     monkeypatch.setattr(builtins, "__import__", no_otel)
     with pytest.raises(RuntimeError, match=r"caching-proxy\[otel\]"):
         tracing.setup_opentelemetry()
+
+
+def test_close_flushes_then_shuts_down_once() -> None:
+    from caching_proxy.tracing import _flush_and_shut_down
+
+    calls: list[str] = []
+
+    class Provider:
+        def force_flush(self) -> None:
+            calls.append("flush")
+
+        def shutdown(self) -> None:
+            calls.append("shutdown")
+
+    tracing = Tracing(FakeTracer(), shutdown=_flush_and_shut_down(Provider()))
+    tracing.close()
+    tracing.close()
+
+    assert calls == ["flush", "shutdown"]
+
+
+def test_a_provider_without_an_sdk_has_nothing_to_flush() -> None:
+    from caching_proxy.tracing import _flush_and_shut_down
+
+    assert _flush_and_shut_down(object()) is None
+    Tracing().close()  # disabled tracing closes without error
