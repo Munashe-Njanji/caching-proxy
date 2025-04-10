@@ -23,6 +23,7 @@ from caching_proxy.config import (
     DEFAULT_MAX_BODY_BYTES,
     DEFAULT_MAX_CACHE_BYTES,
     DEFAULT_MAX_ENTRIES,
+    DEFAULT_SHUTDOWN_TIMEOUT,
     DEFAULT_TTL_SECONDS,
     DEFAULT_UPSTREAM_CONNECTIONS,
     DEFAULT_UPSTREAM_TIMEOUT,
@@ -163,6 +164,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--shutdown-timeout",
+        type=float,
+        default=_env("SHUTDOWN_TIMEOUT", DEFAULT_SHUTDOWN_TIMEOUT),
+        metavar="SECONDS",
+        help="time allowed on shutdown for running requests and origin fetches to finish",
+    )
+    parser.add_argument(
         "--admin-prefix",
         default=_env("ADMIN_PREFIX", DEFAULT_ADMIN_PREFIX),
         help="path prefix of the health, stats and purge endpoints",
@@ -295,6 +303,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             redirect_hosts=tuple(args.redirect_hosts),
             stale_if_error=args.stale_if_error,
             flush_interval=args.flush_interval,
+            shutdown_timeout=args.shutdown_timeout,
             admin_prefix=args.admin_prefix,
             admin_token=args.admin_token,
             tracing=args.otel,

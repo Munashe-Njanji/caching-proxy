@@ -1670,3 +1670,43 @@ async def test_complete_streams_are_not_counted_as_incomplete(make_proxy: ProxyF
 
     lines = await metric_lines(proxy, "incomplete_responses_total")
     assert [line for line in lines if not line.startswith("#")] == []
+
+
+# Shutdown --------------------------------------------------------------------
+
+
+async def test_shutdown_cancels_fetches_detached_by_an_invalidation(
+    make_proxy: ProxyFactory, origin: Origin
+) -> None:
+    from caching_proxy.server import STATE
+
+    proxy = await make_proxy(shutdown_timeout=0.1)
+    state = proxy.server.app[STATE]
+    origin.delay = 30
+    request = asyncio.ensure_future(proxy.get("/items/1"))
+    await asyncio.sleep(0.05)
+    await proxy.delete("/__proxy/cache", params={"key": "/items/1"})
+    fetches = set(state.fetch_tasks)
+    assert len(fetches) == 1
+    assert state.inflight == {}  # detached, but still running
+
+    request.cancel()
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await proxy.close()
+
+    assert loop.time() - started < 5
+    assert all(task.done() for task in fetches)
+    assert state.fetch_tasks == set()
+
+
+async def test_shutdown_flushes_trace_spans(make_proxy: ProxyFactory) -> None:
+    from caching_proxy.tracing import Tracing
+    from tests.test_tracing import FakeTracer
+
+    closed: list[bool] = []
+    proxy = await make_proxy(tracing=Tracing(FakeTracer(), shutdown=lambda: closed.append(True)))
+    await proxy.get("/products")
+    await proxy.close()
+
+    assert closed == [True]

@@ -17,6 +17,7 @@ DEFAULT_UPSTREAM_TIMEOUT = 30.0
 DEFAULT_UPSTREAM_CONNECTIONS = 100
 DEFAULT_FLUSH_INTERVAL = 30.0
 DEFAULT_ADMIN_PREFIX = "/__proxy"
+DEFAULT_SHUTDOWN_TIMEOUT = 10.0
 MIN_ADMIN_TOKEN_LENGTH = 16
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
@@ -78,6 +79,8 @@ class ProxyConfig:
             stale when the origin is down, times out or answers with a 5xx.
             ``0`` turns this off.
         flush_interval: Seconds between background saves of the cache file.
+        shutdown_timeout: Seconds allowed on shutdown for requests and origin
+            fetches still running to finish before they are cancelled.
         admin_prefix: Path prefix of the built-in health, stats and purge
             endpoints.
         tracing: Emit OpenTelemetry spans (needs the ``otel`` extra).
@@ -101,6 +104,7 @@ class ProxyConfig:
     redirect_hosts: tuple[str, ...] = ()
     stale_if_error: float = 0.0
     flush_interval: float = DEFAULT_FLUSH_INTERVAL
+    shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT
     admin_prefix: str = DEFAULT_ADMIN_PREFIX
     tracing: bool = False
     admin_token: str | None = field(default=None, repr=False)
@@ -127,6 +131,8 @@ class ProxyConfig:
             raise ConfigError(f"stale_if_error must not be negative, got {self.stale_if_error}")
         if self.flush_interval <= 0:
             raise ConfigError(f"flush_interval must be positive, got {self.flush_interval}")
+        if self.shutdown_timeout < 0:
+            raise ConfigError(f"shutdown_timeout must not be negative, got {self.shutdown_timeout}")
         try:
             hosts = tuple(dict.fromkeys(normalise_redirect_host(h) for h in self.redirect_hosts))
         except ValueError as exc:

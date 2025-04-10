@@ -131,7 +131,11 @@ class ProxyState:
     cache: ResponseCache
     store: JsonFileStore | None
     session: ClientSession | None = None
+    #: The fetch each key's new requests join (see :func:`_fetch_shared`).
     inflight: dict[str, asyncio.Task[FetchOutcome]] = field(default_factory=dict)
+    #: Every fetch still running, including ones an invalidation detached
+    #: from ``inflight``, so shutdown can wait for or cancel all of them.
+    fetch_tasks: set[asyncio.Task[FetchOutcome]] = field(default_factory=set)
     started_at: float = field(default_factory=time.time)
     coalesced: int = 0
     bypassed: int = 0
@@ -215,6 +219,7 @@ def run(config: ProxyConfig) -> None:
         port=config.port,
         print=lambda message: logger.info(message.splitlines()[0].strip("= ")),
         access_log_class=RedactingAccessLogger,
+        shutdown_timeout=config.shutdown_timeout,
     )
 
 
@@ -369,14 +374,40 @@ async def _lifespan(app: web.Application) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        # By now the server has stopped accepting requests and given running
+        # handlers their time (aiohttp's shutdown_timeout).
         flusher.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await flusher
-        for task in list(state.inflight.values()):
-            task.cancel()
+        await _stop_fetches(state)
         await state.session.close()
         state.session = None
+        try:
+            await asyncio.to_thread(state.tracing.close)
+        except Exception:
+            logger.exception("Could not flush the remaining trace spans")
         await _flush(state)
+
+
+async def _stop_fetches(state: ProxyState) -> None:
+    """Give origin fetches still running a moment to finish, then cancel them.
+
+    ``state.fetch_tasks`` covers fetches an invalidation detached from the
+    in-flight table too. Any open stream a finished fetch was holding for a
+    client that is no longer there is released.
+    """
+    tasks = set(state.fetch_tasks)
+    if not tasks:
+        return
+    _, pending = await asyncio.wait(tasks, timeout=state.config.shutdown_timeout)
+    for task in pending:
+        task.cancel()
+    if pending:
+        logger.warning("Cancelled %d origin fetches still running at shutdown", len(pending))
+        await asyncio.gather(*pending, return_exceptions=True)
+    for task in tasks:
+        _release_unclaimed_stream(task)
+    state.inflight.clear()
 
 
 async def _flush(state: ProxyState) -> None:
@@ -590,6 +621,8 @@ async def _fetch_shared(
 
     task = asyncio.create_task(_fetch_and_store(state, key, headers))
     state.inflight[key] = task
+    state.fetch_tasks.add(task)
+    task.add_done_callback(state.fetch_tasks.discard)
     task.add_done_callback(functools.partial(_forget_inflight, state.inflight, key))
     try:
         return await asyncio.shield(task)

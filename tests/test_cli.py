@@ -87,6 +87,12 @@ def test_redirect_hosts_default_to_none(captured_run: list[ProxyConfig]) -> None
     assert captured_run[0].redirect_hosts == ()
 
 
+def test_shutdown_timeout_flag(captured_run: list[ProxyConfig]) -> None:
+    cli.main(["--origin", "https://dummyjson.com", "--shutdown-timeout", "2.5"])
+
+    assert captured_run[0].shutdown_timeout == 2.5
+
+
 def test_stale_if_error_flag(captured_run: list[ProxyConfig]) -> None:
     cli.main(["--origin", "https://dummyjson.com", "--stale-if-error", "600"])
 
