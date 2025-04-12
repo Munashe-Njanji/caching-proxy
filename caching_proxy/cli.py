@@ -21,6 +21,7 @@ from caching_proxy.config import (
     DEFAULT_FLUSH_INTERVAL,
     DEFAULT_HOST,
     DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_BUFFERED_BYTES,
     DEFAULT_MAX_CACHE_BYTES,
     DEFAULT_MAX_ENTRIES,
     DEFAULT_SHUTDOWN_TIMEOUT,
@@ -98,6 +99,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=_env("MAX_CACHE_BYTES", DEFAULT_MAX_CACHE_BYTES),
         help="total memory the cached responses may use before the oldest are evicted",
+    )
+    parser.add_argument(
+        "--max-buffered-bytes",
+        type=int,
+        default=_env("MAX_BUFFERED_BYTES", DEFAULT_MAX_BUFFERED_BYTES),
+        metavar="BYTES",
+        help=(
+            "most bytes of origin responses held in memory while being read, across all "
+            "requests; beyond it responses are streamed instead of cached"
+        ),
     )
     parser.add_argument(
         "--cache-file",
@@ -295,6 +306,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_entries=args.max_entries,
             max_body_bytes=args.max_body_bytes,
             max_cache_bytes=args.max_cache_bytes,
+            max_buffered_bytes=args.max_buffered_bytes,
             cache_file=cache_file,
             upstream_timeout=args.upstream_timeout,
             upstream_connections=args.upstream_connections,

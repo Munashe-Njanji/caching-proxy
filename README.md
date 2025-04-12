@@ -55,7 +55,8 @@ simultaneous requests for one uncached URL reached the origin once.
 - Range requests, other preconditions and GET bodies bypass the cache instead of being mishandled.
 
 **Bounded and resilient**
-- LRU eviction by entry count **and total bytes**; large bodies are **streamed**, never buffered.
+- LRU eviction by entry count **and total bytes**; large bodies are **streamed**, never buffered,
+  and a shared budget caps how much of the origin's responses is held in memory at once.
 - Request coalescing: a stampede of identical misses becomes one origin request.
 - Atomic, serialised persistence to a JSON file, so the cache survives restarts.
 - `502` / `504` on origin failure, a cap on origin connections, graceful shutdown.
@@ -136,6 +137,7 @@ caching-proxy --clear-cache [--port 3000] [--cache-file PATH]
 | `--ttl` | `CACHING_PROXY_TTL` | `300` | Seconds a response stays fresh when the origin does not say. |
 | `--max-entries` | `CACHING_PROXY_MAX_ENTRIES` | `1024` | Most responses kept. |
 | `--max-cache-bytes` | `CACHING_PROXY_MAX_CACHE_BYTES` | `268435456` | Most memory, in bytes, the cached responses may use in total. |
+| `--max-buffered-bytes` | `CACHING_PROXY_MAX_BUFFERED_BYTES` | `134217728` | Most bytes of origin responses held in memory while being read, across all requests. Past it, responses are streamed instead of cached. |
 | `--max-body-bytes` | `CACHING_PROXY_MAX_BODY_BYTES` | `10485760` | Larger responses are streamed to the client, never buffered or cached. |
 | `--cache-file` | `CACHING_PROXY_CACHE_FILE` | `cache_data.json` | Where the cache is saved between runs. |
 | `--no-persist` | `CACHING_PROXY_NO_PERSIST` | off | Keep the cache in memory only. |

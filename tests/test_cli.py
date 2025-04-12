@@ -87,6 +87,12 @@ def test_redirect_hosts_default_to_none(captured_run: list[ProxyConfig]) -> None
     assert captured_run[0].redirect_hosts == ()
 
 
+def test_max_buffered_bytes_flag(captured_run: list[ProxyConfig]) -> None:
+    cli.main(["--origin", "https://dummyjson.com", "--max-buffered-bytes", "1048576"])
+
+    assert captured_run[0].max_buffered_bytes == 1048576
+
+
 def test_shutdown_timeout_flag(captured_run: list[ProxyConfig]) -> None:
     cli.main(["--origin", "https://dummyjson.com", "--shutdown-timeout", "2.5"])
 

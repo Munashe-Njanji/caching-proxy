@@ -1710,3 +1710,67 @@ async def test_shutdown_flushes_trace_spans(make_proxy: ProxyFactory) -> None:
     await proxy.close()
 
     assert closed == [True]
+
+
+# Buffering budget ------------------------------------------------------------
+
+
+async def test_responses_are_buffered_and_cached_within_the_budget(
+    make_proxy: ProxyFactory,
+) -> None:
+    from caching_proxy.server import STATE
+
+    proxy = await make_proxy(max_buffered_bytes=4096)
+    await proxy.get("/image")  # 1 KiB with a declared length
+
+    assert (await proxy.get("/image")).headers["X-Cache"] == "HIT"
+    assert proxy.server.app[STATE].buffered_bytes == 0  # released after the read
+
+
+async def test_responses_are_streamed_when_the_budget_is_in_use(
+    make_proxy: ProxyFactory, origin: Origin
+) -> None:
+    from caching_proxy.server import STATE
+
+    proxy = await make_proxy(max_buffered_bytes=4096)
+    state = proxy.server.app[STATE]
+    state.buffered_bytes = 4000  # other requests are reading large bodies
+
+    busy = await proxy.get("/image")
+    assert await busy.read() == BINARY  # still served in full, by streaming
+    assert busy.headers["X-Cache"] == "MISS"
+    state.buffered_bytes = 0
+    after = await proxy.get("/image")
+
+    assert after.headers["X-Cache"] == "MISS"  # the streamed copy was not cached
+    assert (await proxy.get("/image")).headers["X-Cache"] == "HIT"
+    stats = await (await proxy.get("/__proxy/stats")).json()
+    assert stats["buffering"] == {"bytes": 0, "max_bytes": 4096, "overflows": 1}
+
+
+async def test_bodies_of_unknown_length_switch_to_streaming_at_the_budget(
+    make_proxy: ProxyFactory,
+) -> None:
+    from caching_proxy.server import STATE
+
+    proxy = await make_proxy(max_body_bytes=4 * 1024 * 1024, max_buffered_bytes=512 * 1024)
+
+    response = await proxy.get("/large-chunked")  # 2 MiB, no Content-Length
+
+    assert await response.read() == LARGE
+    assert (await proxy.get("/large-chunked")).headers["X-Cache"] == "MISS"
+    assert proxy.server.app[STATE].buffered_bytes == 0
+    text = await (await proxy.get("/__proxy/metrics")).text()
+    assert "caching_proxy_buffer_overflows_total 2" in text
+
+
+async def test_budget_is_released_when_the_origin_fails_midway(
+    make_proxy: ProxyFactory, origin: Origin
+) -> None:
+    from caching_proxy.server import STATE
+
+    proxy = await make_proxy(upstream_timeout=0.2)
+    origin.drip_pause = 0.5
+    assert (await proxy.get("/drip")).status == 504
+
+    assert proxy.server.app[STATE].buffered_bytes == 0

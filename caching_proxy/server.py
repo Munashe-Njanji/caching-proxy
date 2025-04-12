@@ -144,6 +144,10 @@ class ProxyState:
     revalidated_unchanged: int = 0
     upstream_errors: int = 0
     persistence_failures: int = 0
+    #: Bytes of origin responses currently being read into memory.
+    buffered_bytes: int = 0
+    #: Responses streamed instead of buffered because buffered_bytes was full.
+    buffer_overflows: int = 0
     flush_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     metrics: metrics.Registry = field(default_factory=metrics.Registry)
     tracing: Tracing = field(default_factory=Tracing)
@@ -951,20 +955,31 @@ async def _fetch(
     request_time = state.cache.clock()
     response = await _open(state, method, target, headers)
     keep_open = False
+    reserved = 0
     try:
-        if response.content_length is not None and response.content_length > limit:
+        declared = response.content_length
+        if declared is not None and declared > limit:
             keep_open = True
             return OpenStream(response)
+        if declared is not None and not _reserve(state, declared):
+            keep_open = True
+            return OpenStream(response)
+        reserved = declared or 0
         chunks: list[bytes] = []
         size = 0
         try:
             async for chunk in response.content.iter_chunked(STREAM_CHUNK_BYTES):
-                chunks.append(chunk)
                 size += len(chunk)
-                if size > limit:
-                    keep_open = True
-                    state.metrics.upstream_bytes.inc(size)
-                    return OpenStream(response, head=b"".join(chunks))
+                if size > reserved:
+                    # Length not declared (or the origin sent more than it
+                    # said): reserve as the body arrives.
+                    if size > limit or not _reserve(state, size - reserved):
+                        keep_open = True
+                        state.metrics.upstream_bytes.inc(size)
+                        chunks.append(chunk)
+                        return OpenStream(response, head=b"".join(chunks))
+                    reserved = size
+                chunks.append(chunk)
         except asyncio.TimeoutError:
             state.metrics.upstream_timeouts.inc(1, "body")
             raise
@@ -977,8 +992,22 @@ async def _fetch(
             response_time=state.cache.clock(),
         )
     finally:
+        state.buffered_bytes -= reserved
         if not keep_open:
             response.release()
+
+
+def _reserve(state: ProxyState, amount: int) -> bool:
+    """Claim ``amount`` bytes of the shared buffering budget (--max-buffered-bytes).
+
+    Returns ``False``, and counts an overflow, when the budget can't cover
+    it; the caller then streams the response instead of buffering it.
+    """
+    if state.buffered_bytes + amount > state.config.max_buffered_bytes:
+        state.buffer_overflows += 1
+        return False
+    state.buffered_bytes += amount
+    return True
 
 
 #: How a streamed response ended. Only "complete" delivered the whole body.
@@ -1230,6 +1259,11 @@ def _collect_stats(state: ProxyState) -> dict[str, Any]:
             "revalidated_unchanged": state.revalidated_unchanged,
             "upstream_errors": state.upstream_errors,
             "in_flight": len(state.inflight),
+        },
+        "buffering": {
+            "bytes": state.buffered_bytes,
+            "max_bytes": state.config.max_buffered_bytes,
+            "overflows": state.buffer_overflows,
         },
         "persistence": {
             "file": str(state.store.path) if state.store else None,

@@ -41,6 +41,24 @@ _METRICS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
         ("cache", "stale_hits"),
     ),
     (
+        "buffered_bytes",
+        "gauge",
+        "Bytes of origin responses being read into memory right now.",
+        ("buffering", "bytes"),
+    ),
+    (
+        "buffered_capacity_bytes",
+        "gauge",
+        "Most bytes of origin responses that may be read into memory at once.",
+        ("buffering", "max_bytes"),
+    ),
+    (
+        "buffer_overflows_total",
+        "counter",
+        "Responses streamed instead of cached because the buffering budget was in use.",
+        ("buffering", "overflows"),
+    ),
+    (
         "requests_coalesced_total",
         "counter",
         "Requests that shared another request's origin fetch.",
