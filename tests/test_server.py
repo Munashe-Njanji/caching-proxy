@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import io
 import json
 import logging
 import socket
+import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -74,6 +76,7 @@ class Origin:
         self.elsewhere = "http://127.0.0.1:9/"
         self.app.router.add_get("/etag", self.etag)
         self.app.router.add_get("/aged", self.aged)
+        self.app.router.add_get("/dated", self.dated)
         self.app.router.add_get("/large", self.large)
         self.app.router.add_get("/large-chunked", self.large_chunked)
         self.app.router.add_get("/truncated", self.truncated)
@@ -192,6 +195,13 @@ class Origin:
 
     async def aged(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True}, headers={"Cache-Control": "max-age=60", "Age": "50"})
+
+    async def dated(self, request: web.Request) -> web.Response:
+        # Generated 100 seconds ago (by the Date header), with no Age header.
+        date = email.utils.formatdate(time.time() - 100, usegmt=True)
+        return web.json_response(
+            {"ok": True}, headers={"Cache-Control": "max-age=300", "Date": date}
+        )
 
     async def flip(self, request: web.Request) -> web.Response:
         if self.flip_mode == "gone":
@@ -680,6 +690,26 @@ async def test_min_fresh_with_only_if_cached_does_not_contact_the_origin(
 
     assert response.status == 504
     assert origin.calls["/products"] == 1
+
+
+async def test_a_miss_reports_the_corrected_age(
+    proxy: TestClient, origin: Origin, clock: FakeClock
+) -> None:
+    clock.now = time.time()  # compare against the origin's real Date header
+
+    miss = await proxy.get("/dated")
+    clock.advance(5)
+    hit = await proxy.get("/dated")
+
+    assert miss.headers["X-Cache"] == "MISS"
+    assert 99 <= int(miss.headers["Age"]) <= 101
+    assert int(hit.headers["Age"]) == int(miss.headers["Age"]) + 5
+
+
+async def test_a_miss_keeps_the_origins_age_when_it_is_larger(proxy: TestClient) -> None:
+    miss = await proxy.get("/aged")  # Age: 50
+
+    assert miss.headers["Age"] == "50"
 
 
 async def test_only_if_cached(proxy: TestClient, origin: Origin) -> None:

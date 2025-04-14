@@ -121,6 +121,9 @@ class FetchOutcome:
     collapsed: bool = False
     #: The origin confirmed the stored body with 304, so it was not downloaded again.
     revalidated: bool = False
+    #: For a stored response: its age when it arrived (RFC 9111 4.2.3), from
+    #: the origin's Age and Date and the time the request took.
+    initial_age: float | None = None
 
 
 @dataclass
@@ -556,7 +559,13 @@ async def handle_proxy(request: web.Request) -> web.StreamResponse:
             stored=outcome.stored,
             collapsed=outcome.collapsed,
         )
-        return _answer(state, outcome.response, client_headers, "MISS", detail)
+        age = None
+        if outcome.initial_age is not None:
+            # The same corrected age later hits report, so Age never goes
+            # backwards between the miss and the first hit.
+            waited = max(0.0, state.cache.clock() - outcome.response.response_time)
+            age = int(outcome.initial_age + waited)
+        return _answer(state, outcome.response, client_headers, "MISS", detail, age)
     except asyncio.TimeoutError:
         state.upstream_errors += 1
         logger.warning("Origin timed out for %s %s", method, redact_target(target))
@@ -615,7 +624,11 @@ async def _fetch_shared(
         shared = await asyncio.shield(task)
         if shared.stored:
             return FetchOutcome(
-                shared.response, stored=True, collapsed=True, revalidated=shared.revalidated
+                shared.response,
+                stored=True,
+                collapsed=True,
+                revalidated=shared.revalidated,
+                initial_age=shared.initial_age,
             )
         # The response was not shareable (it varies on request headers, or is
         # too large to buffer and so can't be fanned out), so this client
@@ -727,7 +740,7 @@ async def _fetch_and_store(
         upstream.status,
         freshness.remaining,
     )
-    return FetchOutcome(upstream, stored=True)
+    return FetchOutcome(upstream, stored=True, initial_age=freshness.initial_age)
 
 
 def _apply_not_modified(
