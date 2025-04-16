@@ -196,6 +196,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--allow-unauthenticated-admin",
+        action="store_true",
+        default=_env_flag("ALLOW_UNAUTHENTICATED_ADMIN"),
+        help=(
+            "start on a non-loopback --host without an admin token, leaving the stats, "
+            "metrics and purge endpoints open (the health check is always open)"
+        ),
+    )
+    parser.add_argument(
         "--otel",
         action="store_true",
         default=_env_flag("OTEL"),
@@ -318,6 +327,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             shutdown_timeout=args.shutdown_timeout,
             admin_prefix=args.admin_prefix,
             admin_token=args.admin_token,
+            allow_unauthenticated_admin=args.allow_unauthenticated_admin,
             tracing=args.otel,
         )
     except ConfigError as exc:

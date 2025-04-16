@@ -73,16 +73,25 @@ def test_admin_token_is_hidden_from_repr() -> None:
 
 
 @pytest.mark.parametrize(
-    ("host", "token", "exposed"),
+    ("host", "token", "allow", "exposed"),
     [
-        ("127.0.0.1", None, False),
-        ("0.0.0.0", None, True),
-        ("0.0.0.0", "a-long-enough-token", False),
+        ("127.0.0.1", None, False, False),
+        ("::1", None, False, False),
+        ("0.0.0.0", "a-long-enough-token", False, False),
+        ("0.0.0.0", None, True, True),
     ],
 )
-def test_admin_exposed(host: str, token: str | None, exposed: bool) -> None:
-    config = ProxyConfig(origin="https://e.com", host=host, admin_token=token)
+def test_admin_exposed(host: str, token: str | None, allow: bool, exposed: bool) -> None:
+    config = ProxyConfig(
+        origin="https://e.com", host=host, admin_token=token, allow_unauthenticated_admin=allow
+    )
     assert config.admin_exposed is exposed
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.10"])
+def test_open_admin_on_the_network_needs_an_explicit_choice(host: str) -> None:
+    with pytest.raises(ConfigError, match="without an admin token"):
+        ProxyConfig(origin="https://e.com", host=host)
 
 
 def test_redirect_hosts_are_normalised_and_deduplicated() -> None:

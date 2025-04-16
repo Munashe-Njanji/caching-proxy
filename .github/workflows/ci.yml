@@ -97,17 +97,30 @@ jobs:
       - name: Check the container starts and reports healthy
         run: |
           docker run -d --name proxy -p 3000:3000 \
-            -e CACHING_PROXY_ORIGIN=https://example.com caching-proxy:ci
+            -e CACHING_PROXY_ORIGIN=https://example.com \
+            -e CACHING_PROXY_ADMIN_TOKEN=ci-admin-token-0123456789 caching-proxy:ci
           for _ in $(seq 1 30); do
-            curl -sf http://127.0.0.1:3000/__proxy/health && exit 0
+            if curl -sf http://127.0.0.1:3000/__proxy/health; then
+              # Health is public; everything else needs the token.
+              test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/__proxy/stats)" = 401
+              curl -sf -H "Authorization: Bearer ci-admin-token-0123456789" \
+                http://127.0.0.1:3000/__proxy/stats > /dev/null
+              exit 0
+            fi
             sleep 1
           done
           docker logs proxy
           exit 1
+      - name: Check the container refuses to start with open admin endpoints
+        run: |
+          if docker run --rm -e CACHING_PROXY_ORIGIN=https://example.com caching-proxy:ci; then
+            echo "started without an admin token" && exit 1
+          fi
       - name: Check the health check follows a custom admin prefix
         run: |
           docker run -d --name proxy-custom -p 3001:3000 \
             -e CACHING_PROXY_ORIGIN=https://example.com \
+            -e CACHING_PROXY_ADMIN_TOKEN=ci-admin-token-0123456789 \
             -e CACHING_PROXY_ADMIN_PREFIX=/_ops caching-proxy:ci
           for _ in $(seq 1 40); do
             status=$(docker inspect -f '{{.State.Health.Status}}' proxy-custom)

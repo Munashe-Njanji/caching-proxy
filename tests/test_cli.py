@@ -87,6 +87,30 @@ def test_redirect_hosts_default_to_none(captured_run: list[ProxyConfig]) -> None
     assert captured_run[0].redirect_hosts == ()
 
 
+def test_open_admin_on_the_network_is_refused(
+    captured_run: list[ProxyConfig], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["--origin", "https://dummyjson.com", "--host", "0.0.0.0"])
+
+    assert "--allow-unauthenticated-admin" in capsys.readouterr().err
+    assert captured_run == []
+
+
+def test_open_admin_can_be_allowed_explicitly(captured_run: list[ProxyConfig]) -> None:
+    cli.main(
+        [
+            "--origin",
+            "https://dummyjson.com",
+            "--host",
+            "0.0.0.0",
+            "--allow-unauthenticated-admin",
+        ]
+    )
+
+    assert captured_run[0].admin_exposed is True
+
+
 def test_max_buffered_bytes_flag(captured_run: list[ProxyConfig]) -> None:
     cli.main(["--origin", "https://dummyjson.com", "--max-buffered-bytes", "1048576"])
 

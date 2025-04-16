@@ -108,7 +108,8 @@ docker run --rm -p 3000:3000 \
   caching-proxy
 ```
 
-The image listens on `0.0.0.0`, so set an admin token. Mount a volume on `/data` to keep the cache
+The image listens on `0.0.0.0`, so it refuses to start without an admin token (or an explicit
+`CACHING_PROXY_ALLOW_UNAUTHENTICATED_ADMIN=1`). Mount a volume on `/data` to keep the cache
 between container restarts.
 
 ### With the monitoring stack
@@ -117,7 +118,8 @@ between container restarts.
 docker compose -f deploy/docker-compose.yml up --build
 ```
 
-This starts the proxy, Prometheus scraping its metrics, and Grafana on
+This starts the proxy, Prometheus scraping its metrics, and Grafana, each published on
+`127.0.0.1` only. Grafana is on
 [localhost:3001](http://localhost:3001) with the Caching Proxy dashboard: hit ratio, latency
 percentiles by cache result, origin latency and errors, bandwidth served from cache, coalescing,
 revalidation and evictions.
@@ -150,6 +152,8 @@ caching-proxy --clear-cache [--port 3000] [--cache-file PATH]
 | `--allow-redirect-host` | `CACHING_PROXY_ALLOW_REDIRECT_HOSTS` | none | Another host (`host` or `host:port`) whose redirects may be followed, without client credentials. Repeatable; comma-separated in the variable. |
 | `--admin-prefix` | `CACHING_PROXY_ADMIN_PREFIX` | `/__proxy` | Path prefix of the admin endpoints. |
 | `--admin-token` | `CACHING_PROXY_ADMIN_TOKEN` | none | Bearer token required by every admin endpoint except health (16 characters or more). |
+| `--allow-unauthenticated-admin` | `CACHING_PROXY_ALLOW_UNAUTHENTICATED_ADMIN` | off | Start on a non-loopback `--host` without an admin token. Without this, that combination is refused. |
+| `--shutdown-timeout` | `CACHING_PROXY_SHUTDOWN_TIMEOUT` | `10` | Seconds running requests and origin fetches get to finish on shutdown before they are cancelled. |
 | `--otel` | `CACHING_PROXY_OTEL` | off | Export OpenTelemetry traces (needs `pip install "caching-proxy[otel]"`). |
 | `--log-level` | `CACHING_PROXY_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
 | `--log-format` | `CACHING_PROXY_LOG_FORMAT` | `text` | `text`, or `json` for one JSON object per line. |

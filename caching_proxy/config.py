@@ -91,8 +91,12 @@ class ProxyConfig:
             endpoints.
         tracing: Emit OpenTelemetry spans (needs the ``otel`` extra).
         admin_token: Bearer token required by every admin endpoint except
-            health. ``None`` leaves them open, which is only sensible when
-            the proxy listens on loopback.
+            health. ``None`` leaves them open, which is only allowed on
+            loopback unless ``allow_unauthenticated_admin`` says otherwise.
+        allow_unauthenticated_admin: Start on a non-loopback interface
+            without an admin token, leaving stats, metrics, listing and purge
+            open to the network. Off by default, so exposing them is a
+            decision rather than an accident.
     """
 
     origin: str
@@ -115,6 +119,7 @@ class ProxyConfig:
     admin_prefix: str = DEFAULT_ADMIN_PREFIX
     tracing: bool = False
     admin_token: str | None = field(default=None, repr=False)
+    allow_unauthenticated_admin: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "origin", normalise_origin(self.origin))
@@ -156,6 +161,12 @@ class ProxyConfig:
         if self.admin_token is not None and len(self.admin_token) < MIN_ADMIN_TOKEN_LENGTH:
             raise ConfigError(
                 f"admin_token must be at least {MIN_ADMIN_TOKEN_LENGTH} characters long"
+            )
+        if self.admin_exposed and not self.allow_unauthenticated_admin:
+            raise ConfigError(
+                f"listening on {self.host} without an admin token would let anyone on the "
+                "network read the stats and purge the cache; set --admin-token "
+                "(CACHING_PROXY_ADMIN_TOKEN), or pass --allow-unauthenticated-admin"
             )
 
     @property
