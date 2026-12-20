@@ -16,7 +16,7 @@ and persist it to a single JSON file, written atomically and in the background.
 ## Reasons
 
 - **Latency.** A hit is a dictionary lookup on the event loop: no serialisation, no network round
-  trip. The benchmark's warm 1 KiB median is about 2.4 ms end to end, most of it HTTP handling.
+  trip. The benchmark's warm 1 KiB median is about 3 ms end to end, most of it HTTP handling.
 - **No locks.** Every cache operation is synchronous and runs on the one event loop, so coroutines
   can't interleave inside it. Correctness under concurrency comes from structure, not locking.
 - **Operational simplicity.** One process, no extra service to run, secure or monitor.

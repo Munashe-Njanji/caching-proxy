@@ -57,7 +57,10 @@ A response is stored only if all of these hold:
 - it does not set a cookie (`Set-Cookie`);
 - it does not vary on any request header other than `Accept-Encoding` (`Vary: *` included);
 - it is not already stale on arrival;
-- its body fits in `--max-body-bytes`, and it fits in the whole cache (`--max-cache-bytes`).
+- its body fits in `--max-body-bytes`, and it fits in the whole cache (`--max-cache-bytes`);
+- it could be read into memory within `--max-buffered-bytes`, the budget shared by all responses
+  being read from the origin at that moment. A response that would exceed it is streamed to its
+  client and not stored, so a burst of large misses can't take memory beyond the budget.
 
 `--ignore-cache-control` replaces the origin's *freshness* directives with `--ttl`, but never
 overrides the rules above: `no-store`, `private`, `Set-Cookie` and `Vary` always win.
@@ -85,7 +88,8 @@ not stored (unless `--ignore-cache-control` is set).
 The response's **age** counts from when it was generated, not when the proxy received it
 (RFC 9111 4.2.3): the larger of the age implied by `Date` and the `Age` header plus the request's
 round trip. A `max-age=60` response that arrives with `Age: 50` is fresh for about 10 more seconds,
-and hits report `Age: 50` and up. The age survives a restart because the cache file stores when the
+and the miss that stores it, and every hit after, reports that corrected age (`Age: 50` and up).
+The age survives a restart because the cache file stores when the
 response was generated.
 
 ### After it goes stale
@@ -101,6 +105,14 @@ response was generated.
 Bodies are relayed byte for byte, compressed or not, so `Cache-Control: no-transform` is always
 respected. The origin's `Content-Length` is kept on streamed responses; for buffered ones the server
 recomputes it from the same bytes.
+
+### Streamed responses that fail partway
+
+Once a streamed response's headers have gone out, its status can't change. If the origin stops
+(times out or drops the connection) or the client leaves, the proxy closes the connection, so the
+client sees a short body rather than one that looks complete, and records the cause in
+`caching_proxy_incomplete_responses_total{reason}`, the JSON access log's `stream` field and the
+request's trace span.
 
 ## Invalidation
 
@@ -130,7 +142,7 @@ client fetches its own copy. See [ADR 0002](adr/0002-request-coalescing-with-sha
 | --- | --- | --- |
 | `X-Cache` | responses | `HIT`, `MISS` or `BYPASS`, as the roadmap.sh brief asks. |
 | `Cache-Status` | responses | RFC 9211 detail: `hit`, `fwd=miss\|request\|stale\|method\|bypass`, `fwd-status=304`, `ttl=`, `stored`, `collapsed`, `detail=only-if-cached`. |
-| `Age` | hits | Seconds since the response was generated, upstream age included. |
+| `Age` | hits, and misses that were stored | Seconds since the response was generated, upstream age included. |
 | `Via` | both directions | `1.1 caching-proxy/<version>`, appended to any existing value. |
 | `X-Request-ID` | both directions | The client's ID if it sent a safe one, otherwise a new one. |
 | `X-Forwarded-For`, `-Host`, `-Proto` | requests to the origin | The client address (appended), the host it asked for and the scheme. |

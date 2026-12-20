@@ -28,9 +28,10 @@ invalidating correctly, following RFC 9111 on freshness and revalidation, boundi
 observable. Every requirement of the original brief still holds, and
 [a test suite checks each one](#roadmapsh-requirements).
 
-On a local benchmark against an origin with 50 ms latency, cache hits were about 20 times faster
-than going to the origin (median 2.4 ms against 52 ms), a miss added about a millisecond, and 100
-simultaneous requests for one uncached URL reached the origin once.
+On a local benchmark against an origin with 50 ms latency, cache hits were about 17 times faster
+than going to the origin (median 3.0 ms against 51.9 ms), a miss added 2 to 3 ms, 100
+simultaneous requests for one uncached URL reached the origin once, and 100 simultaneous 9 MiB
+misses peaked at 284 MiB of memory with the default buffering budget against 1.2 GiB without it.
 [Method, full results and caveats](docs/benchmarks.md).
 
 ## Features
@@ -58,7 +59,8 @@ simultaneous requests for one uncached URL reached the origin once.
 - LRU eviction by entry count **and total bytes**; large bodies are **streamed**, never buffered,
   and a shared budget caps how much of the origin's responses is held in memory at once.
 - Request coalescing: a stampede of identical misses becomes one origin request.
-- Atomic, serialised persistence to a JSON file, so the cache survives restarts.
+- Atomic, serialised persistence to a JSON Lines file, written and read one entry at a time, so
+  the cache survives restarts without doubling memory.
 - `502` / `504` on origin failure, a cap on origin connections, graceful shutdown.
 
 **Observable and operable**
@@ -257,14 +259,14 @@ flowchart LR
 | [`cache.py`](caching_proxy/cache.py) | `ResponseCache`: LRU with per-entry expiry, entry and byte limits, generations for safe invalidation, encoding variants. |
 | [`headers.py`](caching_proxy/headers.py) | Pure HTTP rules: hop-by-hop filtering, `Cache-Control` parsing, freshness and age, cacheability, conditional requests, `Cache-Status`. |
 | [`server.py`](caching_proxy/server.py) | The aiohttp application: forwarding, streaming, coalescing, revalidation, invalidation, lifecycle and admin endpoints. |
-| [`storage.py`](caching_proxy/storage.py) | `JsonFileStore`: versioned, base64-encoded JSON written atomically. |
+| [`storage.py`](caching_proxy/storage.py) | `JsonFileStore`: a versioned JSON Lines file, one base64-encoded entry per line, written atomically. |
 | [`metrics.py`](caching_proxy/metrics.py) | Counters and histograms in Prometheus text format, with no dependency. |
 | [`logs.py`](caching_proxy/logs.py), [`redaction.py`](caching_proxy/redaction.py) | Request IDs, JSON logs and query-string redaction. |
 | [`tracing.py`](caching_proxy/tracing.py) | Optional OpenTelemetry spans and context propagation. |
 | [`cli.py`](caching_proxy/cli.py), [`client.py`](caching_proxy/client.py) | The `caching-proxy` and `caching-proxy-client` commands. |
 
 The reasoning behind the main choices is in [docs/adr](docs/adr): why the cache is process-local,
-how coalescing works, and why encodings are relayed untouched.
+how coalescing works, why encodings are relayed untouched, and which redirects are followed.
 
 ## Observability
 
@@ -273,7 +275,7 @@ how coalescing works, and why encodings are relayed untouched.
   class, `response_bytes_total` and `upstream_response_bytes_total`, upstream timeouts (waiting
   for headers or partway through a body) and errors, responses cut short after their headers
   were sent (`incomplete_responses_total` by cause: origin timeout, origin error, client gone),
-  redirects followed or refused,
+  redirects followed or refused, the buffering budget's use and overflows,
   plus every cache counter (hits, misses, evictions, invalidations, revalidations, stale hits,
   coalesced requests, persistence failures) and gauges for entries and bytes. Labels only take
   values from small fixed sets, never paths or client addresses.

@@ -26,6 +26,6 @@ Security tab, rather than in a public issue.
   address. Add other hosts with `--allow-redirect-host` only if you trust them; client credentials
   are never sent to them.
 - **The monitoring stack is for local use.** `deploy/docker-compose.yml` publishes its ports on
-  `127.0.0.1` only and uses a fixed demonstration token and lets anyone view Grafana without signing in. Change both
-  before exposing it.
+  `127.0.0.1` only, uses a fixed demonstration token, and lets anyone view Grafana without
+  signing in. Change both before exposing it.
 - **One process per cache file.** Two processes writing the same file overwrite each other.
