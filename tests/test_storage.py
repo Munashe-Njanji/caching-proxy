@@ -5,7 +5,13 @@ from pathlib import Path
 import pytest
 
 from caching_proxy.cache import CachedResponse
-from caching_proxy.storage import FORMAT_VERSION, JsonFileStore, decode_entry, encode_entry
+from caching_proxy.storage import (
+    FORMAT_VERSION,
+    LEGACY_FORMAT_VERSION,
+    JsonFileStore,
+    decode_entry,
+    encode_entry,
+)
 
 ENTRY = CachedResponse(
     status=200,
@@ -83,7 +89,10 @@ def test_missing_file_loads_as_empty(tmp_path: Path) -> None:
     [
         "{not json",
         json.dumps({"/products": {"headers": {}, "content": "legacy format"}}),
-        json.dumps({"version": FORMAT_VERSION, "entries": []}),
+        json.dumps({"version": LEGACY_FORMAT_VERSION, "entries": []}),
+        json.dumps({"version": 99, "entries": {}}),
+        '{"version": 99}\n',
+        '{"version": "2"}\n',
     ],
 )
 def test_unusable_files_load_as_empty(
@@ -102,7 +111,7 @@ def test_bad_entries_are_skipped_but_good_ones_load(tmp_path: Path) -> None:
     path.write_text(
         json.dumps(
             {
-                "version": FORMAT_VERSION,
+                "version": LEGACY_FORMAT_VERSION,
                 "entries": {"/good": encode_entry(ENTRY), "/bad": {"status": 200}},
             }
         ),
@@ -118,3 +127,37 @@ def test_clear_reports_how_many_entries_were_removed(tmp_path: Path) -> None:
 
     assert store.clear() == 2
     assert store.load() == {}
+
+
+def test_files_are_json_lines_with_one_entry_per_line(tmp_path: Path) -> None:
+    store = JsonFileStore(tmp_path / "cache.json")
+    store.save({"/a": ENTRY, "/b ae=gzip": ENTRY})
+
+    lines = store.path.read_text(encoding="utf-8").splitlines()
+
+    assert json.loads(lines[0]) == {"version": FORMAT_VERSION}
+    assert [json.loads(line)["key"] for line in lines[1:]] == ["/a", "/b ae=gzip"]
+
+
+def test_files_from_older_versions_still_load(tmp_path: Path) -> None:
+    path = tmp_path / "cache.json"
+    legacy = {"version": LEGACY_FORMAT_VERSION, "entries": {"/img": encode_entry(ENTRY)}}
+    path.write_text(json.dumps(legacy, separators=(",", ":")), encoding="utf-8")
+    store = JsonFileStore(path)
+
+    assert store.load() == {"/img": ENTRY}
+    store.save(store.load())  # the next save upgrades the file
+    assert json.loads(path.read_text(encoding="utf-8").splitlines()[0])["version"] == 2
+
+
+def test_damaged_lines_are_skipped(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    store = JsonFileStore(tmp_path / "cache.json")
+    store.save({"/a": ENTRY, "/b": ENTRY})
+    lines = store.path.read_text(encoding="utf-8").splitlines()
+    lines.insert(2, '{"key": "/broken", "status": 200')  # cut off mid-write
+    lines.insert(3, "[]")
+    store.path.write_text("\n".join(lines) + "\n\n", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        assert store.load() == {"/a": ENTRY, "/b": ENTRY}
+    assert "Skipping line 3" in caplog.text

@@ -1261,12 +1261,14 @@ async def test_upgraded_cache_files_keep_must_revalidate(
     first = await make_proxy()
     await first.get("/strict")  # max-age=10, must-revalidate
     await first.close()
-    # Rewrite the file as 1.x wrote it, without the allow_stale field.
+    # Rewrite the file as 1.x wrote it: one JSON object, no allow_stale field.
     path = tmp_path / "cache.json"
-    data = json.loads(path.read_text())
-    for entry in data["entries"].values():
+    entries = {}
+    for line in path.read_text().splitlines()[1:]:
+        entry = json.loads(line)
         del entry["allow_stale"]
-    path.write_text(json.dumps(data))
+        entries[entry.pop("key")] = entry
+    path.write_text(json.dumps({"version": 1, "entries": entries}))
 
     upgraded = await make_proxy(stale_if_error=600)
     clock.advance(30)
