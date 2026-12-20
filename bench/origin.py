@@ -21,7 +21,11 @@ def build_app(latency: float) -> web.Application:
         served["count"] += 1
         await asyncio.sleep(latency)
         size = int(request.query.get("size", "1024"))
-        body = bodies.setdefault(size, bytes(index % 251 for index in range(size)))
+        body = bodies.get(size)
+        if body is None:
+            # Built once per size. (setdefault would rebuild the body on every
+            # request, making the origin CPU-bound on large bodies.)
+            body = bodies[size] = bytes(range(251)) * (size // 251) + bytes(range(size % 251))
         return web.Response(
             body=body,
             content_type="application/octet-stream",
