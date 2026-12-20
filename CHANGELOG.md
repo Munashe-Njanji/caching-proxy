@@ -6,6 +6,66 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-20
+
+A correctness and release-hardening release, from a second review of 2.0.0. Two defaults change
+for safety (redirects and open admin endpoints), hence the major version. The roadmap.sh
+interface is unchanged.
+
+### Changed (breaking)
+
+- Redirects are followed only within the origin (including the `http` to `https` upgrade of the
+  same host), and only for `GET` and `HEAD` without a body. Other hosts need
+  `--allow-redirect-host` and never receive the client's `Authorization`, `Cookie` or custom
+  headers. Every other redirect is passed back to the client.
+- The proxy refuses to start on a non-loopback interface without an admin token, unless
+  `--allow-unauthenticated-admin` is given. The health check stays public.
+- `caching_proxy_upstream_timeouts_total` has a `phase` label (`headers` or `body`).
+
+### Changed
+
+- The cache file is JSON Lines (format version 2), saved and loaded one entry at a time, so a
+  save no longer needs a second encoded copy of the whole cache in memory. Version 1 files still
+  load, and a damaged line is skipped instead of discarding the file.
+
+### Added
+
+- `min-fresh` request directive.
+- `--max-buffered-bytes`: a memory budget shared by every response being read from the origin;
+  responses beyond it are streamed instead of cached.
+- `--shutdown-timeout` for running requests and origin fetches on shutdown.
+- `caching_proxy_incomplete_responses_total{reason}`, a `stream` field in JSON access logs and a
+  `caching_proxy.stream_outcome` span attribute for responses cut short after their headers.
+- `caching_proxy_upstream_redirects_total{outcome}`, buffering gauges and
+  `caching_proxy_buffer_overflows_total`.
+- A dependency audit job and an SBOM for the Docker image in CI.
+- Benchmarks repeated three times (medians reported), plus large concurrent misses and
+  persistence.
+- ADR 0004 on the redirect policy.
+
+### Fixed
+
+- `Cache-Control: only-if-cached` was ignored on requests that bypass the cache (credentials,
+  ranges, preconditions, GET bodies); they now get `504` without contacting the origin.
+- `If-None-Match: *` now matches a response without an `ETag`, and quoted tags containing commas
+  are parsed correctly.
+- `Accept-Encoding: identity;q=0` was forwarded as `Accept-Encoding: identity`; such requests now
+  bypass the cache with the client's own header. Malformed weights are ignored.
+- Entries loaded from 1.x cache files derive `allow_stale` from their headers instead of
+  defaulting to allowed, so `must-revalidate` survives an upgrade.
+- A prefix purge no longer stops unrelated in-flight fetches from being cached.
+- A streamed chunked response cut short by the origin ended with the final chunk, so clients took
+  it for complete; the connection is now closed instead.
+- Fetches detached by an invalidation are now tracked and stopped on shutdown.
+- The first miss reports the corrected `Age` that later hits continue from.
+- Buffered trace spans are flushed when the proxy stops.
+- The benchmark's test origin rebuilt every body on each request, which made it the bottleneck
+  in 2.0.0's large-body results.
+
+### Security
+
+- The Compose monitoring stack publishes its ports on `127.0.0.1` only.
+
 ## [2.0.0] - 2025-03-21
 
 A hardening release that makes the proxy safe to run as a shared cache, follows RFC 9111 more
