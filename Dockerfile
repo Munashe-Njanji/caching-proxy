@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1
 
 # ---- build: turn the project and its dependencies into wheels ----
-FROM python:3.12-slim AS build
+FROM python:3.15-slim AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY caching_proxy ./caching_proxy
 RUN pip wheel --no-cache-dir --wheel-dir /wheels .
 
 # ---- runtime: a small image with no compilers and a non-root user ----
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
